@@ -9,25 +9,28 @@ Local server with no external libraries:
 
 Run:  python zs_server.py      then open  http://127.0.0.1:8765
 """
+import base64
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 VERSION = "1.2"
 HOME = Path.home()
 PORT = int(os.environ.get("PORT", "8765"))
 HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ZS_HOME = Path(os.environ.get("ZS_HOME", str(HOME / "webscout-engine"))).expanduser()
-REPORTS = Path(os.environ.get("ZS_REPORTS", str(HOME / ".webscout" / "reports"))).expanduser()  # legacy
+REPORTS = Path(os.environ.get("ZS_REPORTS", str(HOME / ".webscout" / "reports"))).expanduser()  # fallback folder, used only if -o is ignored
 RUN_TMP = Path(os.environ.get("ZS_TMP", str(HOME / ".zs_run"))).expanduser()
 
 ID_RE = re.compile(r"^[A-Za-z0-9]{6,32}$")
@@ -35,6 +38,12 @@ LOG_RE = re.compile(r"^log (\d+)$")
 TARGET_RE = re.compile(r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?(/[^\s]*)?$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MODULES = ["infra", "origin", "files", "dirs", "params", "tech", "vuln"]
+DEV_KEY = HOME / ".webscout-dev" / "license_private.pem"  # exists only on the developer's phone
+DEV_FEATURES = {"deep", "zap"}
+DEVICE_RE = re.compile(r"^[0-9a-f]{8,32}$")
+NAME_RE = re.compile(base64.b64decode(b"VmxQXzEyfEFsbXVuaGFyaWZcdyp8TW9kZGVyfFlvdXNzZWZ8WmVyb1NwZWN0ZXJ8emVyb3NwZWN0ZXI=").decode(), re.I)  # encoded: keeps the words out of plain text
+CATCH_PORTS = (47931, 51337, 39119)
+HIDDEN_KEYS = {"developer", base64.b64decode(b"bW9kZGVy").decode()}  # internal fields never shown
 
 
 def pick_logs():
@@ -122,7 +131,7 @@ def public_scan(d):
     """Strip internal fields from the raw data before serving it."""
     if not isinstance(d, dict):
         return d
-    out = {k: v for k, v in d.items() if str(k).lower() not in ("modder", "developer")}
+    out = {k: v for k, v in d.items() if str(k).lower() not in HIDDEN_KEYS}
     # The raw file nests findings under report.modules[].findings; flatten them for the UI.
     if not isinstance(out.get("findings"), list):
         flat = []
@@ -152,21 +161,32 @@ def running():
     return Run.proc is not None and Run.ended is None
 
 
+def scrub(obj):
+    """Remove the developer field and author names from every string in a report."""
+    if isinstance(obj, dict):
+        return {k: scrub(v) for k, v in obj.items() if str(k).lower() not in HIDDEN_KEYS}
+    if isinstance(obj, list):
+        return [scrub(x) for x in obj]
+    if isinstance(obj, str):
+        return NAME_RE.sub("", obj)
+    return obj
+
+
 def sanitize_reports(files, catch_all):
-    """Clean reports: remove the developer name and downgrade port findings if the site accepts all ports."""
+    """Remove author names; if the site accepts all ports, mark port findings as unreliable."""
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for p in files:
         try:
             if p.suffix == ".json":
-                data = json.loads(p.read_text(encoding="utf-8"))
-                data.pop("developer", None)
+                data = scrub(json.loads(p.read_text(encoding="utf-8")))
                 for mod in (data.get("report", {}).get("modules") or []):
                     for f in mod.get("findings") or []:
                         if catch_all and f.get("check") == "exposed-service":
                             f["severity"] = "info"
                             f["catch_all"] = True
                             f["impact"] = "Unreliable result: the site accepts connections on all ports."
-                        counts[f.get("severity", "info")] = counts.get(f.get("severity", "info"), 0) + 1
+                        sev = f.get("severity", "info")
+                        counts[sev] = counts.get(sev, 0) + 1
                     for o in mod.get("observations") or []:
                         if catch_all and o.get("kind") == "port":
                             o["severity"] = "info"
@@ -176,8 +196,19 @@ def sanitize_reports(files, catch_all):
             elif p.suffix == ".html":
                 html = p.read_text(encoding="utf-8")
                 html = re.sub(r"<p>\s*Developed by.*?</p>", "", html, flags=re.S)
-                p.write_text(html, encoding="utf-8")
+                p.write_text(NAME_RE.sub("", html), encoding="utf-8")
+            elif p.suffix in (".csv", ".sarif"):
+                p.write_text(NAME_RE.sub("", p.read_text(encoding="utf-8")), encoding="utf-8")
         except Exception:
+            pass
+
+
+def scrub_old_reports():
+    """Startup cleanup: strip author names from reports saved before this version."""
+    for _, d in log_dirs():
+        try:
+            sanitize_reports([p for p in d.iterdir() if p.is_file()], False)
+        except OSError:
             pass
 
 
@@ -230,16 +261,235 @@ def pump(proc):
 
 
 def catch_all_check(target):
-    """Check whether the site accepts a connection on a random port (meaning port results are unreliable)."""
+    """Probe a few random ports; if most accept, the site accepts everything and port results are unreliable."""
     from urllib.parse import urlparse
     import socket
     host = urlparse(target).hostname or target
     try:
         ip = socket.gethostbyname(host)
-        with socket.create_connection((ip, 47931), timeout=3):
-            return True
     except Exception:
         return False
+    hits = 0
+    for port in CATCH_PORTS:
+        try:
+            with socket.create_connection((ip, port), timeout=2):
+                hits += 1
+        except Exception:
+            pass
+    return hits >= 2
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+_cpu_prev = None
+GPU_PATHS = ["/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", "/sys/class/misc/mali0/device/utilization",
+             "/sys/devices/platform/mali.0/utilization", "/sys/kernel/gpu/gpu_busy"]
+
+def read_file(p):
+    try:
+        return Path(p).read_text().strip()
+    except Exception:
+        return None
+
+def sys_stats():
+    global _cpu_prev
+    cpu = None
+    try:
+        parts = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
+        idle = parts[3] + parts[4]
+        total = sum(parts)
+        if _cpu_prev:
+            dt, di = total - _cpu_prev[0], idle - _cpu_prev[1]
+            cpu = round(100 * (1 - di / dt), 1) if dt > 0 else None
+        _cpu_prev = (total, idle)
+    except Exception:
+        pass
+    ram = None
+    try:
+        mi = {l.split(":")[0]: int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines()}
+        ram = round(100 * (1 - mi["MemAvailable"] / mi["MemTotal"]), 1)
+    except Exception:
+        pass
+    gpu = None
+    for p in GPU_PATHS:
+        v = read_file(p)
+        if v and v.rstrip("%").isdigit():
+            gpu = int(v.rstrip("%"))
+            break
+    cores = os.cpu_count() or 1
+    if cpu is None:
+        cpu = min(100.0, round(os.getloadavg()[0] / cores * 100, 1))
+    return {"cpu": cpu, "ram": ram, "gpu": gpu, "cores": cores, "load": round(os.getloadavg()[0], 2)}
+
+def make_key(data):
+    """Create an activation key "WS1.<payload>.<signature>" signed with the developer's private key."""
+    device = str(data.get("device", "")).strip().lower()
+    if not DEVICE_RE.match(device):
+        return None, "invalid device id"
+    days = data.get("days", 0)
+    if not isinstance(days, int) or isinstance(days, bool) or not 0 <= days <= 3650:
+        return None, "invalid duration"
+    feats = data.get("features", [])
+    if not isinstance(feats, list) or not all(f in DEV_FEATURES for f in feats):
+        return None, "invalid features"
+    if not DEV_KEY.is_file():
+        return None, "private key not found on this device (run termux/make_dev_key.sh)"
+    exp = int(time.time()) + days * 86400 if days else 0
+    body = json.dumps({"d": device, "e": exp, "f": sorted(set(feats))}, separators=(",", ":")).encode()
+    payload = b64url(body)
+    try:
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(DEV_KEY)],
+                           input=payload.encode(), capture_output=True, timeout=20)
+    except Exception as e:
+        return None, f"signing failed: {e}"
+    if r.returncode or not r.stdout:
+        return None, "signing failed"
+    return f"WS1.{payload}.{b64url(r.stdout)}", None
+
+
+LIC_PUB = Path(__file__).resolve().parent / "license_pub.b64"
+_pem_cache = None
+
+def _pub_pem():
+    """Public key (DER base64 from make_dev_key.sh) converted to PEM for openssl. None if missing."""
+    global _pem_cache
+    if _pem_cache is None and LIC_PUB.is_file():
+        try:
+            der = base64.b64decode(LIC_PUB.read_text().strip())
+            r = subprocess.run(["openssl", "pkey", "-pubin", "-inform", "DER", "-outform", "PEM"],
+                               input=der, capture_output=True, timeout=20)
+            if r.returncode == 0 and r.stdout:
+                _pem_cache = r.stdout
+        except Exception:
+            pass
+    return _pem_cache
+
+def lic_ok(key, device, feature="deep"):
+    """True when this device may run a deep scan: the developer's own device, or a valid VIP key bound to this device."""
+    if DEV_KEY.is_file():
+        return True
+    pem = _pub_pem()
+    if not pem or not key or not device:
+        return False
+    try:
+        parts = key.strip().split(".")
+        if len(parts) != 3 or parts[0] != "WS1":
+            return False
+        payload = parts[1].encode()
+        sig = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+        body = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except Exception:
+        return False
+    if str(body.get("d", "")).lower() != device.strip().lower():
+        return False
+    exp = body.get("e", 0)
+    if exp and time.time() > exp:
+        return False
+    if feature not in (body.get("f") or []):
+        return False
+    with tempfile.TemporaryDirectory() as td:
+        pf, sf = Path(td) / "pub.pem", Path(td) / "sig.bin"
+        pf.write_bytes(pem)
+        sf.write_bytes(sig)
+        r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pf), "-signature", str(sf)],
+                           input=payload, capture_output=True, timeout=20)
+    return r.returncode == 0
+
+
+ALLOW_FILE = Path(__file__).resolve().parent / "allowed_targets.txt"
+DEFAULT_ALLOW = {"testphp.vulnweb.com", "testasp.vulnweb.com"}
+
+def target_allowed(target):
+    """Scans run only on hosts in the built-in test list or in allowed_targets.txt (one host per line)."""
+    host = (urlparse(target).hostname or "").lower()
+    names = set(DEFAULT_ALLOW)
+    try:
+        if ALLOW_FILE.is_file():
+            names |= {l.strip().lower() for l in ALLOW_FILE.read_text(encoding="utf-8").splitlines()
+                      if l.strip() and not l.strip().startswith("#")}
+    except Exception:
+        pass
+    return host in names
+
+
+ZAP_URL = os.environ.get("ZAP_URL", "http://127.0.0.1:8080")
+ZAP_KEY_FILE = Path(__file__).resolve().parent / "zap_key.txt"
+ZAP_JOBS = {}
+ZAP_LOCK = threading.Lock()
+
+def zap_key():
+    try:
+        return ZAP_KEY_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+def zap_call(path, **params):
+    import urllib.request, urllib.parse
+    params["apikey"] = zap_key()
+    url = ZAP_URL + path + "?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+def _zap_wait(view, action_id, key):
+    while True:
+        st = int(zap_call(view, **{key: action_id}).get("status", 0))
+        if st >= 100:
+            return
+        time.sleep(3)
+
+def zap_save(target, rows, started):
+    """Store ZAP results as a normal scan file, so they appear in history with the same layout."""
+    sid = os.urandom(6).hex()
+    dirs = sorted(log_dirs(), reverse=True)
+    d = dirs[0][1] if dirs else LOGS / "log 1"
+    d.mkdir(parents=True, exist_ok=True)
+    risk = {"Critical": "CRITICAL", "High": "HIGH", "Medium": "MEDIUM", "Low": "LOW"}
+    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+    findings = []
+    for r in rows:
+        sev = risk.get(r.get("risk", ""), "INFO")
+        counts[sev] += 1
+        findings.append({"title": r.get("name", ""), "severity": sev, "url": r.get("url", ""),
+                         "description": r.get("desc", ""), "remediation": r.get("solution", ""), "category": "ZAP"})
+    now = time.time()
+    data = {"tool": "ZAP", "version": "2.17.0", "schema_version": 1,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)),
+            "summary": {"target": target, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)),
+                        "duration_seconds": round(now - started, 1), "completed": True, "interrupted": False,
+                        "severity_counts": counts,
+                        "modules": [{"name": "zap", "title": "ZAP", "status": "completed",
+                                     "findings": len(findings), "requests": 0, "duration_seconds": round(now - started, 1)}]},
+            "findings": findings}
+    (d / f"zap_{sid}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return sid
+
+def zap_job(jid, target):
+    def set_state(**kw):
+        with ZAP_LOCK:
+            ZAP_JOBS[jid].update(kw)
+    try:
+        sid = zap_call("/JSON/spider/action/scan", url=target)["scan"]
+        _zap_wait("/JSON/spider/view/status/", sid, "scanId")
+        aid = zap_call("/JSON/ascan/action/scan", url=target, recurse="true")["scan"]
+        _zap_wait("/JSON/ascan/view/status/", aid, "scanId")
+        alerts = zap_call("/JSON/core/view/alerts", baseurl=target).get("alerts", [])
+        rows = [{"name": a.get("alert", ""), "risk": a.get("risk", ""), "url": a.get("url", ""),
+                 "solution": a.get("solution", ""), "desc": a.get("description", "")} for a in alerts]
+        saved = zap_save(target, rows, ZAP_JOBS[jid].get("started", time.time()))
+        set_state(state="done", alerts=rows, saved=saved)
+    except Exception as e:
+        set_state(state="error", error=str(e)[:300])
+
+def zap_start(target):
+    if not zap_key():
+        return None, "zap_key.txt not found"
+    jid = base64.urlsafe_b64encode(os.urandom(9)).decode()
+    with ZAP_LOCK:
+        ZAP_JOBS[jid] = {"state": "running", "target": target, "started": time.time()}
+    threading.Thread(target=zap_job, args=(jid, target), daemon=True).start()
+    return jid, None
 
 
 def start_run(target, modules, deep=False):
@@ -508,7 +758,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/manifest.json":
             return self.json(MANIFEST)
         if path == "/api/info":
-            return self.json({"version": VERSION, "logs": str(LOGS), "tool": ZS_HOME.is_dir()})
+            return self.json({"version": VERSION, "logs": str(LOGS), "tool": ZS_HOME.is_dir(), "dev": DEV_KEY.is_file()})
+        m = re.match(r"^/api/zap/job/([A-Za-z0-9_-]+)$", path)
+        if m:
+            with ZAP_LOCK:
+                job = ZAP_JOBS.get(m.group(1))
+            return self.json(job) if job else self.json({"error": "not found"}, 404)
+        if path == "/api/stats":
+            return self.json(sys_stats())
         if path == "/api/scans":
             return self.json(list_scans())
         if path == "/api/run":
@@ -541,12 +798,29 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             return self.json({"error": "bad request"}, 400)
 
+        if path == "/api/zap/start":
+            target = str(data.get("target", "")).strip()
+            if data.get("authorized") is not True:
+                return self.json({"error": "authorization required"}, 400)
+            if not TARGET_RE.match(target):
+                return self.json({"error": "invalid target (http:// or https://)"}, 400)
+            if not target_allowed(target):
+                return self.json({"error": "target is not allowed"}, 403)
+            if not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", ""), "zap"):
+                return self.json({"error": "ZAP scan needs a license with the zap feature"}, 403)
+            jid, err = zap_start(target)
+            return self.json({"error": err}, 500) if err else self.json({"id": jid})
+
         if path == "/api/run":
             target = str(data.get("target", "")).strip()
             if data.get("authorized") is not True:
                 return self.json({"error": "authorization required"}, 400)
             if not TARGET_RE.match(target):
                 return self.json({"error": "invalid target (http:// or https://)"}, 400)
+            if not target_allowed(target):
+                return self.json({"error": "target is not allowed"}, 403)
+            if data.get("deep") is True and not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", "")):
+                return self.json({"error": "deep scan needs a VIP license"}, 403)
             mods = data.get("modules") or ["all"]
             if not isinstance(mods, list) or not all(m == "all" or m in MODULES for m in mods):
                 return self.json({"error": "invalid modules"}, 400)
@@ -561,6 +835,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"deleted": delete_scans(ids)})
         if path == "/api/run/stop":
             return self.json({"ok": stop_run()})
+        if path == "/api/dev/keygen":
+            key, err = make_key(data)
+            return self.json({"key": key} if key else {"error": err}, 200 if key else 400)
         self.json({"error": "not found"}, 404)
 
 
@@ -609,7 +886,10 @@ a.card:active{transform:scale(.985);background:var(--card2)}
 .stat{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px}
 .stat b{display:block;font-size:28px;font-weight:700;letter-spacing:-.5px}
 .bar{display:flex;height:8px;border-radius:99px;overflow:hidden;background:var(--card2);margin:12px 0}
-.bar i{display:block;transition:width .6s}
+.bar i{display:block;height:100%;min-width:0;background:linear-gradient(90deg,#ff4d6d,#ff8fa3);transition:width .6s}
+.wait .bar i{background:linear-gradient(90deg,#0ea5e9,#38bdf8);box-shadow:0 0 10px rgba(56,189,248,.6)}
+.sbar .bar{height:6px;margin:0}
+.sbar .bar i{background:linear-gradient(90deg,#0ea5e9,#38bdf8)}
 .tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:14px 0 4px}
 .tile{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:10px 2px;text-align:center;color:var(--txt);font:inherit;cursor:pointer}
 .tile b{display:block;font-size:20px;line-height:1.2}
@@ -669,6 +949,28 @@ details summary{cursor:pointer}
 .bar.ind i{width:30%!important;animation:ind 1.4s ease-in-out infinite}
 @keyframes ind{0%{margin-inline-start:-30%}100%{margin-inline-start:100%}}
 
+.chk.locked{opacity:.6;cursor:not-allowed}.chk.locked span{text-decoration:line-through;text-decoration-color:#ff4d6d;text-decoration-thickness:2px;color:var(--critical)}.vip{font-style:normal;margin-inline-start:auto;font-size:12px;color:#ff8fa3;border:1px solid #ff4d6d;border-radius:999px;padding:2px 8px;white-space:nowrap}
+.energy{position:relative;width:min(250px,80vw);height:min(250px,80vw);margin:8px auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle,rgba(56,189,248,.12),transparent 70%);box-shadow:0 0 26px rgba(56,189,248,.45),inset 0 0 26px rgba(56,189,248,.35);}
+.energy::after{content:"";position:absolute;inset:-10px;border-radius:50%;border:3px solid transparent;border-top-color:#38bdf8;border-right-color:rgba(56,189,248,.35);box-shadow:0 0 18px rgba(56,189,248,.6);animation:spin 1.2s linear infinite}
+.shield{width:50px;height:50px;fill:rgba(56,189,248,.18);stroke:#38bdf8;stroke-width:1.6;filter:drop-shadow(0 0 6px #38bdf8);animation:shieldblink 1.4s ease-in-out infinite}
+.ak{position:absolute;inset:0}
+.ak-halo{position:absolute;left:50%;top:50%;width:52%;height:52%;transform:translate(-50%,-50%);border-radius:50%;border:2px solid rgba(56,189,248,.7);box-shadow:0 0 18px rgba(56,189,248,.6),inset 0 0 18px rgba(56,189,248,.35);animation:akp 2s ease-in-out infinite;transition:box-shadow .2s}
+.ak-halo.hit{box-shadow:0 0 38px #38bdf8,inset 0 0 30px #38bdf8}
+@keyframes akp{0%,100%{opacity:.55}50%{opacity:1}}
+.ak-shield{position:absolute;left:25%;top:25%;width:50%;height:50%;fill:rgba(56,189,248,.14);stroke:#38bdf8;stroke-width:1.2;filter:drop-shadow(0 0 8px #38bdf8)}
+.ak-v{position:absolute;width:30px;height:30px;margin:-15px 0 0 -15px;filter:drop-shadow(0 0 5px rgba(167,139,250,.7))}
+.ak-v svg{width:100%;height:100%;display:block}
+.ak-v.dead{opacity:0;transform:scale(1.9);transition:transform .25s ease-out,opacity .25s}
+.ak-boom{position:absolute;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid #c4b5fd;box-shadow:0 0 16px #a78bfa;pointer-events:none;animation:akb .5s ease-out forwards}
+@keyframes akb{from{transform:scale(.2);opacity:1}to{transform:scale(2.6);opacity:0}}
+.ak-bit{position:absolute;font:700 12px ui-monospace,Menlo,Consolas,monospace;color:#7dd3fc;text-shadow:0 0 6px #38bdf8;pointer-events:none;transform:translate(-50%,-50%)}
+.ring-pct{text-align:center;font-size:22px;font-weight:700;color:#38bdf8;margin:-2px 0 10px;font-variant-numeric:tabular-nums}
+.sysgrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:12px}.sbar .sl{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}.sbar .sl b{color:#38bdf8;font-variant-numeric:tabular-nums}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes shieldblink{0%,100%{opacity:1}50%{opacity:.15}}
+.tbl{overflow-x:auto;margin-top:10px}.tbl table{width:100%;border-collapse:collapse;font-size:13px}.tbl td,.tbl th{border-bottom:1px solid #252c3b;padding:6px;text-align:start;vertical-align:top}
+body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input,textarea{-webkit-user-select:text;user-select:text}
 </style>
 </head>
 <body>
@@ -688,11 +990,19 @@ details summary{cursor:pointer}
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const LS={get(k,d){try{return localStorage.getItem(k)||d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const SND={on:()=>LS.get('zs_snd','1')==='1',vol:()=>Number(LS.get('zs_vol','25'))};
+let actx=null;
+function clickSnd(){if(!SND.on())return;try{actx=actx||new(window.AudioContext||window.webkitAudioContext)();const o=actx.createOscillator(),g=actx.createGain();o.type='sine';o.frequency.value=880;const v=Math.max(0,Math.min(100,SND.vol()))/100*0.12;g.gain.setValueAtTime(v,actx.currentTime);g.gain.exponentialRampToValueAtTime(0.0001,actx.currentTime+0.06);o.connect(g);g.connect(actx.destination);o.start();o.stop(actx.currentTime+0.07)}catch(e){}}
+document.addEventListener('pointerdown',e=>{const el=e.target.closest&&e.target.closest('button,.chk,.tile,a,.seg button');if(el)clickSnd()},true);
+document.addEventListener('contextmenu',e=>{if(!(e.target.closest&&e.target.closest('input,textarea')))e.preventDefault()});
+document.addEventListener('copy',e=>{if(!(e.target.closest&&e.target.closest('input,textarea')))e.preventDefault()});
+document.addEventListener('change',e=>{if(e.target.id==='snd_on')LS.set('zs_snd',e.target.checked?'1':'0');if(e.target.id==='snd_vol')LS.set('zs_vol',e.target.value)});
+document.addEventListener('click',e=>{if(e.target.id==='dev_txtcopy'){const v=document.getElementById('dev_txt').value;try{Android.copy(v)}catch(err){try{navigator.clipboard.writeText(v)}catch(e2){}}}});
 let lang=LS.get('zs_lang','ar'),theme=LS.get('zs_theme','dark');
 if(lang!=='ar'&&lang!=='en')lang='ar';if(theme!=='dark'&&theme!=='light')theme='dark';
 
 const I={
-ar:{select:'تحديد',cancel:'إلغاء',all:'الكل',delete:'حذف',deleted:'تم الحذف',no_match:'لا توجد نتائج',selected:'محدّد',delete_sel:'حذف المحدد',delete_all:'حذف الكل',confirm_sel:'سيتم حذف الفحوصات المحددة نهائياً من الهاتف. هل أنت متأكد؟',confirm_all:'سيتم حذف جميع الفحوصات نهائياً من الهاتف. هل أنت متأكد؟',sure:'تأكيد الحذف',nav_scan:'فحص',nav_hist:'السجل',nav_set:'الإعدادات',reload:'تحديث',t_scan:'فحص جديد',t_hist:'السجل',t_set:'الإعدادات',t_det:'تفاصيل الفحص',
+ar:{vip_only:'هذه الميزة لأعضاء VIP فقط',gpu_na:'قراءة GPU غير متاحة على هذا الجهاز',need_lic:'يحتاج ترخيص',dev:'خيارات المطور',t_dev:'خيارات المطور',dev_dev:'معرّف الجهاز',dev_days:'مدة الصلاحية (أيام)',dev_forever:'بدون انتهاء',dev_feat:'الميزات المفعّلة',dev_f_deep:'فحص عميق وشامل',dev_gen:'توليد المفتاح',dev_key:'مفتاح التفعيل',dev_copy:'نسخ المفتاح',dev_fail:'فشل التوليد',dev_hint:'معرّف الجهاز بيظهر للمستخدم بشاشة التفعيل.',select:'تحديد',cancel:'إلغاء',all:'الكل',delete:'حذف',deleted:'تم الحذف',no_match:'لا توجد نتائج',selected:'محدّد',delete_sel:'حذف المحدد',delete_all:'حذف الكل',confirm_sel:'سيتم حذف الفحوصات المحددة نهائياً من الهاتف. هل أنت متأكد؟',confirm_all:'سيتم حذف جميع الفحوصات نهائياً من الهاتف. هل أنت متأكد؟',sure:'تأكيد الحذف',nav_scan:'فحص',nav_hist:'السجل',nav_set:'الإعدادات',reload:'تحديث',t_scan:'فحص جديد',t_hist:'السجل',t_set:'الإعدادات',t_det:'تفاصيل الفحص',
  target:'رابط الهدف',mods:'الوحدات',m_all:'الكل',m_infra:'البنية التحتية',m_origin:'المصدر',m_files:'الملفات الحساسة',m_dirs:'المجلدات',m_params:'المعاملات',m_tech:'التقنيات',m_vuln:'فحص الويب',
  auth:'أؤكد أنني أملك هذا الموقع أو لدي إذن كتابي بفحصه. الفحص دون إذن ممنوع قانونياً.',start:'ابدأ الفحص',stop:'إيقاف',
  bar_run:'الفحص جارٍ',bar_done:'اكتمل الفحص، اضغط لعرض النتيجة',running:'جارٍ الفحص...',
@@ -704,7 +1014,7 @@ ar:{select:'تحديد',cancel:'إلغاء',all:'الكل',delete:'حذف',delet
  lang:'اللغة',theme:'المظهر',dark:'داكن',light:'فاتح',info:'معلومات التطبيق',ver:'الإصدار',desc:'واجهة هاتف لفحص الأمان، تعمل مع أداة WebScout على تيرمكس.',
  store:'مكان حفظ السجلات',tool:'الأداة',tool_ok:'موجودة',tool_no:'غير موجودة',resp_h:'الاستخدام المسؤول',
  resp:'استخدم التطبيق على مواقع تملكها أو لديك إذن كتابي بفحصها فقط. المستخدم مسؤول عن استخدامه.',err:'تعذّر تحميل البيانات.',m:'د',s:'ث'},
-en:{select:'Select',cancel:'Cancel',all:'All',delete:'Delete',deleted:'Deleted',no_match:'No matches',selected:'Selected',delete_sel:'Delete selected',delete_all:'Delete all',confirm_sel:'The selected scans will be permanently deleted from your phone. Are you sure?',confirm_all:'All scans will be permanently deleted from your phone. Are you sure?',sure:'Confirm deletion',nav_scan:'Scan',nav_hist:'History',nav_set:'Settings',reload:'Refresh',t_scan:'New scan',t_hist:'History',t_set:'Settings',t_det:'Scan details',
+en:{vip_only:'This feature is for VIP users only',gpu_na:'GPU usage is not exposed on this device',need_lic:'needs license',dev:'Developer options',t_dev:'Developer options',dev_dev:'Device ID',dev_days:'Validity (days)',dev_forever:'No expiry',dev_feat:'Enabled features',dev_f_deep:'Deep full scan',dev_gen:'Generate key',dev_key:'Activation key',dev_copy:'Copy key',dev_fail:'Generation failed',dev_hint:'The device ID is shown to the user on the activation screen.',select:'Select',cancel:'Cancel',all:'All',delete:'Delete',deleted:'Deleted',no_match:'No matches',selected:'Selected',delete_sel:'Delete selected',delete_all:'Delete all',confirm_sel:'The selected scans will be permanently deleted from your phone. Are you sure?',confirm_all:'All scans will be permanently deleted from your phone. Are you sure?',sure:'Confirm deletion',nav_scan:'Scan',nav_hist:'History',nav_set:'Settings',reload:'Refresh',t_scan:'New scan',t_hist:'History',t_set:'Settings',t_det:'Scan details',
  target:'Target URL',mods:'Modules',m_all:'All',m_infra:'Infra',m_origin:'Origin',m_files:'Sensitive files',m_dirs:'Directories',m_params:'Parameters',m_tech:'Technology',m_vuln:'Web checks',
  auth:'I confirm I own this site or have written permission to test it. Testing without permission is illegal.',start:'Start scan',stop:'Stop',
  bar_run:'Scan started and running',bar_done:'Scan finished, tap to view the result',running:'Scanning...',
@@ -751,8 +1061,9 @@ function stLabel(x){const k='st_'+x;return I[lang][k]!==undefined?I[lang][k]:x}
 const app=$('#app');
 let cache=null,info={},gstate=null,tickBase=0,tickAt=0,sel=new Set(['all']),fsev=null,curScan=null;
 
+function licFeatures(){try{const a=JSON.parse(window.Android&&Android.features?Android.features():'[]');return Array.isArray(a)?a:[]}catch(e){return []}}
 async function api(p){const r=await fetch(p);if(!r.ok)throw new Error(r.status);return r.json()}
-async function post(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json','X-ZS':'1'},body:JSON.stringify(b||{})});
+async function post(p,b){const lk=(window.Android&&Android.licenseKey)?Android.licenseKey():'';const di=(window.Android&&Android.deviceId)?Android.deviceId():'';const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json','X-ZS':'1','X-ZS-Lic':lk||'','X-ZS-Dev':di||''},body:JSON.stringify(b||{})});
  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
 const fdate=s=>{if(!s)return '';try{return new Date(s).toLocaleString(lang==='ar'?'ar':'en-GB',{dateStyle:'medium',timeStyle:'short'})}catch(e){return s}};
 const fdur=s=>s==null?'':(s>=60?Math.floor(s/60)+t('m')+' '+Math.round(s%60)+t('s'):Math.round(s)+t('s'));
@@ -786,7 +1097,7 @@ function drawBar(){
  if(st&&st.running){
   b.className='';b.style.display='flex';b.href='#/';
   if(b.dataset.k!=='run'){b.dataset.k='run';
-   b.innerHTML=`<span class="spin"></span><span class="t">${esc(t('bar_run'))}: <span class="ltr" style="display:inline">${esc(st.target)}</span></span><span class="tm">${fdur(elapsed())}</span>`;}
+   b.innerHTML=`<span class="spin"></span><span class="t">${esc(t('bar_run'))}: <span class="ltr" style="display:inline">${esc(st.target)}</span></span>`;}
  }else if(Date.now()<doneUntil){
   b.className='done';b.style.display='flex';b.href='#/history';
   if(b.dataset.k!=='done'){b.dataset.k='done';
@@ -819,54 +1130,92 @@ function check(){
  $('#go').disabled=!ok;
 }
 function waitVals(st){
- const p=st.progress||{};const el=elapsed();
+ const p=st.progress||{};
  const pct=p.pct!=null?p.pct:(p.total?Math.round(p.done/p.total*100):null);
- let eta=null;if(pct!=null&&pct>0&&pct<100)eta=el*(100-pct)/pct;
- return {el:el,pct:pct,att:p.req!=null?p.req:'—',etaTxt:eta==null?t('eta_calc'):'≈ '+fdur(eta)};
+ return {pct:pct};
 }
+const bar=(id,v)=>`<div class="sbar"><div class="sl"><span>${id}</span><b id="sv_${id}">${v==null?'—':v+'%'}</b></div><div class="bar"><i id="si_${id}" style="width:${v==null?0:v}%"></i></div></div>`;
 function waitHTML(st){
  const v=waitVals(st);
  return `<div class="wait">
-  <div class="ring ${v.pct==null?'spin':''}" id="wring"><svg viewBox="0 0 120 120"><circle class="rb" cx="60" cy="60" r="52"/><circle class="rf" id="wdash" cx="60" cy="60" r="52"/></svg><b id="wpct">${v.pct!=null?Math.round(v.pct)+'%':'...'}</b></div>
-  <div class="grid3">
-   <div class="stat2"><span>${t('elapsed')}</span><b id="wtm">${fdur(v.el)}</b></div>
-   <div class="stat2"><span>${t('attempts')}</span><b id="watt">${v.att}</b></div>
-   <div class="stat2"><span>${t('eta')}</span><b id="weta">${v.etaTxt}</b></div>
-  </div>
-  <div class="bar ${v.pct==null?'ind':''}" id="wbar"><i id="wbari" style="width:${v.pct!=null?v.pct:0}%"></i></div>
-  <div id="wlive"></div>
+  <div class="energy" id="wring"><div class="ak" id="ak"><div class="ak-halo" id="akhalo"></div><svg class="ak-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg></div></div>
+  <div class="ring-pct" id="wpct">${v.pct!=null?Math.round(v.pct)+'%':''}</div>
+  <div class="sysgrid">${bar('CPU',null)}${bar('GPU',null)}${bar('RAM',null)}</div>
+  <p class="mut" id="snote" style="text-align:center;margin:6px 0 0;font-size:12px"></p>
  </div>`;
 }
-function liveHTML(st){
- const L=st.live||{};const sv=L.sev||{};
- const chip=(k,c)=>`<span class="lchip ${c}">${k} <b>${sv[k]!=null?sv[k]:0}</b></span>`;
- const rows=(L.recent||[]).map(r=>`<div class="ltr">${esc(r)}</div>`).join('');
- const tasks=L.tasks!=null?`${L.tasks}/${L.total}`:'—';
- return `<div class="live"><div class="lrow">${chip('CRITICAL','c-critical')}${chip('HIGH','c-high')}${chip('MEDIUM','c-medium')}${chip('LOW','c-low')}${chip('INFO','c-info')}</div>
-  <div class="mut" style="margin:6px 0">${t('tasks')}: <b class="ltr">${tasks}</b> &middot; ${t('probes')}: <b class="ltr">${L.probes!=null?L.probes:'—'}</b></div>
-  <div class="lprobes ltr">${rows}</div></div>`;
+let statBusy=false,statLast=0;
+async function pollStats(){
+ if(statBusy||Date.now()-statLast<900)return;statBusy=true;statLast=Date.now();
+ try{
+  const s=await api('/api/stats');
+  const put=(k,v)=>{const b=$('#sv_'+k),i=$('#si_'+k);if(b)b.textContent=v==null?'—':v+'%';if(i)i.style.width=(v==null?0:Math.min(100,v))+'%'};
+  put('CPU',s.cpu);put('RAM',s.ram);put('GPU',s.gpu);
+  const n=$('#snote');if(n)n.textContent=(s.gpu==null?t('gpu_na'):'')+(s.cores?' · '+s.cores+' cores':'');
+ }catch(e){}
+ finally{statBusy=false}
 }
-function updateLive(st){
- const box=$('#wlive');if(!box)return;
- const h=liveHTML(st);if(box.dataset.h!==h){box.innerHTML=h;box.dataset.h=h}
-}
+function liveHTML(st){return ''}
+function updateLive(st){}
 function updateWait(st){
  const v=waitVals(st);
- const r=$('#wring');if(r)r.className='ring'+(v.pct==null?' spin':'');
- const d=$('#wdash');if(d)d.style.strokeDasharray=v.pct!=null?(326*v.pct/100).toFixed(1)+' 326':'80 246';
- const set=(id,txt)=>{const e=$(id);if(e&&e.textContent!==txt)e.textContent=txt};
- set('#wpct',v.pct!=null?Math.round(v.pct)+'%':'...');
- set('#watt',String(v.att));
- set('#weta',v.etaTxt);
- const bb=$('#wbar');if(bb)bb.className='bar'+(v.pct==null?' ind':'');
- const bi=$('#wbari');if(bi)bi.style.width=(v.pct!=null?v.pct:0)+'%';
+ const e=$('#wpct');if(e){const tx=v.pct!=null?Math.round(v.pct)+'%':'';if(e.textContent!==tx)e.textContent=tx}
+  pollStats();
+}
+
+const AK_VIRUS='<svg viewBox="0 0 64 64"><defs><radialGradient id="akg" cx="38%" cy="32%"><stop offset="0" stop-color="#ddd6fe"/><stop offset=".5" stop-color="#7c3aed"/><stop offset="1" stop-color="#2e1065"/></radialGradient></defs>'
+ + [0,25.7,51.4,77.1,102.8,128.6,154.3,180,205.7,231.4,257.1,282.8,308.6,334.3].map(a=>{const r=Math.PI*a/180,c=Math.cos(r),d=Math.sin(r);return `<line x1="${32+c*17}" y1="${32+d*17}" x2="${32+c*25}" y2="${32+d*25}" stroke="#a78bfa" stroke-width="2.4"/><circle cx="${32+c*27}" cy="${32+d*27}" r="3.2" fill="#ddd6fe"/>`}).join('')
+ + '<circle cx="32" cy="32" r="17" fill="url(#akg)"/><ellipse cx="26" cy="26" rx="6" ry="3.5" fill="#fff" opacity=".3"/>'
+ + '<circle cx="29" cy="35" r="2" fill="#f0abfc" opacity=".6"/><circle cx="37" cy="30" r="1.5" fill="#f0abfc" opacity=".5"/></svg>';
+function startAttack(){
+ const root=document.getElementById('ak'); if(!root)return;
+ const halo=document.getElementById('akhalo');
+ const C=50, RS=46, RH=26, act=[];
+ const rnd=(a,b)=>a+Math.random()*(b-a);
+ const bit=()=>Math.random()<.5?'0':'1';
+ function spawn(){
+  if(!document.getElementById('ak'))return;
+  const a=Math.random()*Math.PI*2, ja=a+rnd(-.2,.2);
+  const el=document.createElement('span'); el.className='ak-v'; el.innerHTML=AK_VIRUS;
+  root.appendChild(el);
+  act.push({el,sx:C+RS*Math.cos(a),sy:C+RS*Math.sin(a),tx:C+RH*Math.cos(ja),ty:C+RH*Math.sin(ja),t0:performance.now(),d:rnd(2600,3800),st:'fly'});
+ }
+ function impact(v){
+  v.st='dead';
+  halo.classList.add('hit'); setTimeout(()=>halo.classList.remove('hit'),220);
+  const bx=v.tx, by=v.ty;
+  const boom=document.createElement('span'); boom.className='ak-boom';
+  boom.style.left=bx+'%'; boom.style.top=by+'%'; root.appendChild(boom); setTimeout(()=>boom.remove(),520);
+  for(let i=0;i<8;i++){
+   const b=document.createElement('span'); b.className='ak-bit'; b.textContent=bit();
+   b.style.left=bx+'%'; b.style.top=by+'%'; root.appendChild(b);
+   const ang=Math.random()*Math.PI*2, dist=rnd(28,60);
+   const an=b.animate([{transform:'translate(-50%,-50%)',opacity:1},{transform:`translate(calc(-50% + ${Math.cos(ang)*dist}px),calc(-50% + ${Math.sin(ang)*dist}px))`,opacity:0}],{duration:800,easing:'ease-out'});
+   an.onfinish=()=>b.remove();
+  }
+  v.el.classList.add('dead'); setTimeout(()=>v.el.remove(),280);
+  setTimeout(spawn,rnd(500,1200));
+ }
+ function tick(now){
+  if(!document.getElementById('ak'))return;
+  for(const v of act){
+   if(v.st!=='fly')continue;
+   const p=Math.min(1,(now-v.t0)/v.d), e=p*p;
+   if(p>=1){impact(v);continue}
+   v.el.style.left=(v.sx+(v.tx-v.sx)*e)+'%'; v.el.style.top=(v.sy+(v.ty-v.sy)*e)+'%';
+  }
+  for(let i=act.length-1;i>=0;i--)if(act[i].st==='dead')act.splice(i,1);
+  requestAnimationFrame(tick);
+ }
+ for(let i=0;i<3;i++)setTimeout(spawn,i*800);
+ requestAnimationFrame(tick);
 }
 function renderRun(){
  const box=$('#runbox');if(!box)return;check();
  const st=gstate;if(!st||!st.started){box.style.display='none';return}
  box.style.display='block';
  let head;
- if(st.running)head=`<span class="spin big"></span><b class="c-medium">${t('running')}</b><span class="mut" id="rtm">${fdur(elapsed())}</span>`;
+ if(st.running)head=`<span class="spin big"></span><b class="c-medium">${t('running')}</b>`;
  else{
   const k=st.code===0?'s_done':STOPPED.includes(st.code)?'s_stop':st.code===2?'s_cfg':st.code===3?'s_auth':'s_err';
   head=`<b class="${st.code===0?'c-ok':'c-high'}">${st.code===0?'&#10004; ':''}${t(k)}</b>`;
@@ -874,38 +1223,53 @@ function renderRun(){
  const hk=st.running?'r':'d'+st.code;
  if(box.dataset.hk!==hk){$('#rhead').innerHTML=head;box.dataset.hk=hk}
  if(st.running){
-  if($('#wpct'))updateWait(st);else $('#rwait').innerHTML=waitHTML(st);
+  if($('#wpct'))updateWait(st);else{$('#rwait').innerHTML=waitHTML(st);startAttack()}
   updateLive(st);
  }else if($('#rwait').innerHTML){$('#rwait').innerHTML=''}
  $('#stop').style.display=st.running?'inline-block':'none';
  $('#rtg').textContent=st.running?'':st.target;
  $('#rsave').textContent=(!st.running&&st.log_name)?`${t('saved')}: ${st.log_name}`:'';
- const lg=$('#rlog');const atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-20;
- lg.textContent=st.log.join('\n');if(atEnd)lg.scrollTop=lg.scrollHeight;
+ const lg=$('#rlog');if(lg){const atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-20;lg.textContent=st.log.join('\n');if(atEnd)lg.scrollTop=lg.scrollHeight}
  $('#rlink').innerHTML=(!st.running&&st.log_name)?`<a class="btn" href="#/last">${t('view')}</a>`:'';
 }
 async function scanView(){
  setNav('scan');
+ try{info=await api('/api/info')}catch(e){}
+ const canDeep=licFeatures().includes('deep');
  show(`<div class="card">
   <label class="lbl" for="tg">${t('target')}</label>
   <input id="tg" class="inp ltr" placeholder="https://example.com" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false">
   <label class="lbl">${t('mods')}</label><div class="row" id="mods"></div>
-  <label class="chk"><input type="checkbox" id="deep"><span>${t('deep')}</span></label>
+  <label class="chk${canDeep?'':' locked'}" id="deeplbl"><input type="checkbox" id="deep"${canDeep?'':' disabled'}><span>${t('deep')}</span>${canDeep?'':'<em class="vip">&#128274; VIP</em>'}</label>
   <label class="chk"><input type="checkbox" id="auth"><span>${t('auth')}</span></label>
   <button class="btn" id="go" disabled style="width:100%">${t('start')}</button>
+  ${licFeatures().includes('zap')?`<button class="btn ghost" id="zapgo" style="width:100%;margin-top:8px">${lang==='ar'?'فحص ZAP':'ZAP scan'}</button><div id="zapout"></div>`:''}
   <p id="err" style="color:var(--critical);margin:10px 0 0"></p></div>
   <div class="card" id="runbox" style="display:none">
    <div class="row sp"><div class="row" id="rhead"></div><button class="btn ghost" id="stop" style="display:none;padding:8px 14px">${t('stop')}</button></div>
-   <div class="mut ltr" id="rtg" style="margin:6px 0 10px"></div><div id="rwait"></div><details style="margin-top:10px"><summary class="mut">${t('log')}</summary><pre id="rlog"></pre></details>
+   <div class="mut ltr" id="rtg" style="margin:6px 0 10px"></div><div id="rwait"></div>${info.dev?'<details style="margin-top:10px"><summary class="mut">'+t('log')+'</summary><pre id="rlog"></pre></details>':''}
    <p class="mut" id="rsave" style="margin:10px 0 0"></p><p id="rlink" style="margin:10px 0 0"></p></div>`,t('t_scan'));
  drawMods();
  $('#mods').onclick=e=>{const k=e.target.dataset&&e.target.dataset.k;if(!k)return;
   if(k==='all')sel=new Set(['all']);else{sel.delete('all');sel.has(k)?sel.delete(k):sel.add(k);if(!sel.size)sel=new Set(['all'])}drawMods()};
  $('#tg').oninput=check;$('#auth').onchange=check;
+ if($('#zapgo'))$('#zapgo').onclick=async()=>{
+  const tgt=$('#tg').value.trim();$('#err').textContent='';$('#zapout').innerHTML='';
+  if(!$('#auth').checked){$('#err').textContent=lang==='ar'?'لازم تأكد الإذن أولاً':'Confirm authorization first';return}
+  let r;try{r=await post('/api/zap/start',{target:tgt,authorized:true})}catch(e){$('#err').textContent=e.message;return}
+  $('#zapout').innerHTML=`<p class="mut">${lang==='ar'?'فحص ZAP شغّال...':'ZAP scan running...'}</p>`;
+  for(;;){
+   await new Promise(res=>setTimeout(res,3000));
+   let j;try{j=await api('/api/zap/job/'+r.id)}catch(e){$('#zapout').innerHTML=`<p style="color:var(--critical)">${esc(e.message)}</p>`;break}
+   if(j.state==='running')continue;
+   $('#zapout').innerHTML=j.state==='error'?`<p style="color:var(--critical)">${esc(j.error||'')}</p>`:zapTable(j.alerts||[]);
+   break;
+  }
+ };
  $('#go').onclick=async()=>{
   $('#err').textContent='';$('#go').disabled=true;
   try{
-   await post('/api/run',{target:$('#tg').value.trim(),modules:[...sel],authorized:$('#auth').checked,deep:$('#deep').checked});
+   await post('/api/run',{target:$('#tg').value.trim(),modules:[...sel],authorized:$('#auth').checked,deep:$('#deep').checked&&canDeep});
    try{navigator.vibrate&&navigator.vibrate(80)}catch(e){}
    try{window.Android&&Android.toast&&Android.toast(t('toast'))}catch(e){}
    await gpoll();window.scrollTo(0,0);
@@ -1001,7 +1365,7 @@ function findingHTML(f){
  const sev=normSev(f.severity);
  const tstr=txt(title||'finding');
  const sub=(kc&&txt(cat)!==tstr)?`<div class="mut">${esc(txt(cat))}</div>`:'';
- const rest={};Object.keys(f).forEach(k=>{if(!used.has(k)&&String(k).toLowerCase()!=='modder')rest[k]=f[k]});
+ const rest={};Object.keys(f).forEach(k=>{if(!used.has(k))rest[k]=f[k]});
  const na=`<span class="mut">${t('f_none')}</span>`;
  const where=loc?esc(txt(loc))+(par?` <span class="mut">(${esc(txt(par))})</span>`:''):na;
  const evHTML=ev!==''?`<pre>${esc(txt(ev)).slice(0,2500)}</pre>`:na;
@@ -1037,10 +1401,9 @@ async function scanView2(id){
  const l=await scans();const meta=l.find(x=>x.id===id)||{};
  show(`<div class="card"><b class="ltr">${esc(s.target)}</b>
   <div class="mut" style="margin:4px 0">${meta.log?'log '+meta.log+' &middot; ':''}${fdate(s.started_at)} &middot; ${fdur(s.duration_seconds)}</div>
-  <div class="tiles">${SEV.map(k=>`<button class="tile c-${k}" data-k="${k}"><b>${sev[k]||0}</b><span>${sevName(k)}</span></button>`).join('')}</div>
   ${s.interrupted?`<p class="c-medium" style="margin:8px 0 0">${t('interrupted')}</p>`:''}
   ${meta.has_html?`<p style="margin:12px 0 0"><a class="btn" href="/report/${esc(id)}.html">${t('orig')}</a></p>`:''}</div>
-  <h2>${t('findings')} (${fl.length})</h2><div id="fl"></div>
+  <h2>${t('findings')}</h2><div id="fl"></div>
   <h2>${t('modules_h')}</h2>${mods||'<div class="mut">-</div>'}
   ${sk?`<h2>${t('skipped_h')}</h2>${sk}`:''}
   <h2>${t('raw_h')}</h2><details class="card"><summary>${t('raw_show')}</summary><pre style="margin-top:10px">${esc(JSON.stringify(d,null,2).slice(0,60000))}</pre></details>`,t('t_det'),true);
@@ -1052,10 +1415,11 @@ async function scanView2(id){
 async function settings(){
  setNav('set');
  try{info=await api('/api/info')}catch(e){}
- show(`<div class="card"><div class="k" style="margin-top:0">${t('lang')}</div>
+ show(`<div class="card"><div class="k" style="margin-top:0">${lang==='ar'?'الصوت':'Sound'}</div><label class="chk"><input type="checkbox" id="snd_on"${SND.on()?' checked':''}><span>${lang==='ar'?'صوت خفيف عند الضغط':'Soft tap sound'}</span></label><input type="range" id="snd_vol" min="0" max="100" value="${SND.vol()}" style="width:100%;margin-top:10px"></div><div class="card"><div class="k" style="margin-top:0">${t('lang')}</div>
    <div class="seg" id="sl"><button data-v="ar" class="${lang==='ar'?'on':''}">العربية</button><button data-v="en" class="${lang==='en'?'on':''}">English</button></div>
    <div class="k">${t('theme')}</div>
    <div class="seg" id="st"><button data-v="dark" class="${theme==='dark'?'on':''}">${t('dark')}</button><button data-v="light" class="${theme==='light'?'on':''}">${t('light')}</button></div></div>
+  ${info.dev?`<div class="card"><button class="btn ghost" id="devbtn" style="width:100%">${t('dev')}</button></div>`:''}
   <h2>${t('info')}</h2>
   <div class="card"><b>WebScout</b><p class="mut" style="margin:4px 0 8px">${t('desc')}</p>
    <div class="kv"><span>${t('ver')}</span><b class="ltr">${esc(info.version||'')}</b></div>
@@ -1064,6 +1428,40 @@ async function settings(){
   <div class="card"><b>${t('resp_h')}</b><p class="mut" style="margin:6px 0 0">${t('resp')}</p></div>`,t('t_set'));
  $('#sl').onclick=e=>{const v=e.target.dataset&&e.target.dataset.v;if(!v)return;lang=v;LS.set('zs_lang',v);applyLook();settings()};
  $('#st').onclick=e=>{const v=e.target.dataset&&e.target.dataset.v;if(!v)return;theme=v;LS.set('zs_theme',v);applyLook();settings()};
+ if(info.dev)$('#devbtn').onclick=()=>{location.hash='#/dev'};
+}
+
+function zapTable(rows){
+ if(!rows.length)return `<p class="mut">${lang==='ar'?'ما في ثغرات مسجّلة':'No alerts'}</p>`;
+ const h=lang==='ar'?['الثغرة','الخطورة','الرابط','الحل']:['Alert','Risk','URL','Solution'];
+ return `<div class="tbl"><table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${rows.map(r=>`<tr><td>${esc(r.name)}</td><td>${esc(r.risk)}</td><td class="ltr">${esc(r.url)}</td><td>${esc(r.solution)}</td></tr>`).join('')}</table></div>`;
+}
+async function devView(){
+ setNav('set');
+ show(`<div class="card">
+  <label class="lbl" for="dev_d">${t('dev_dev')}</label>
+  <input id="dev_d" class="inp ltr" placeholder="0123456789abcdef" autocomplete="off" spellcheck="false">
+  <label class="lbl">${t('dev_days')}</label>
+  <input id="dev_days" class="inp ltr" type="number" inputmode="numeric" min="0" max="3650" value="30" placeholder="0 = ${t('dev_forever')}">
+  <label class="lbl">${t('dev_feat')}</label>
+  <label class="chk"><input type="checkbox" id="dev_f_deep" checked><span>${t('dev_f_deep')}</span></label>
+  <label class="chk"><input type="checkbox" id="dev_f_zap"><span>${lang==='ar'?'فحص ZAP':'ZAP scan'}</span></label>
+  <label class="lbl">${lang==='ar'?'نص للمستخدمين (انسخه وأرسله)':'Text for users (copy and send)'}</label><textarea id="dev_txt" class="inp" rows="4" style="width:100%;box-sizing:border-box"></textarea><button class="btn ghost" id="dev_txtcopy" style="width:100%">${lang==='ar'?'نسخ النص':'Copy text'}</button>
+  <p class="mut" style="margin:10px 0">${t('dev_hint')}</p>
+  <button class="btn" id="dev_go" style="width:100%">${t('dev_gen')}</button>
+  <p id="dev_err" style="color:var(--critical);margin:10px 0 0"></p>
+  <div id="dev_out"></div></div>`,t('t_dev'),true);
+ $('#dev_go').onclick=async()=>{
+  $('#dev_err').textContent='';$('#dev_out').innerHTML='';
+  try{
+   const dv=$('#dev_days').value.trim();const days=dv===''?NaN:Number(dv);
+   if(!Number.isInteger(days)||days<0||days>3650){$('#dev_err').textContent=lang==='ar'?'المدة لازم تكون رقم من 0 لـ 3650 (0 = بدون حد)':'Days must be 0 to 3650 (0 = no expiry)';return}
+   const feats=[];if($('#dev_f_deep').checked)feats.push('deep');if($('#dev_f_zap').checked)feats.push('zap');
+   const r=await post('/api/dev/keygen',{device:$('#dev_d').value.trim().toLowerCase(),days:days,features:feats});
+   $('#dev_out').innerHTML=`<div class="k">${t('dev_key')}</div><pre class="ltr" id="dev_key">${esc(r.key)}</pre><button class="btn ghost" id="dev_copy" style="width:100%">${t('dev_copy')}</button>`;
+   $('#dev_copy').onclick=()=>{try{Android.copy(r.key)}catch(e){try{navigator.clipboard.writeText(r.key)}catch(e2){}}};
+  }catch(e){$('#dev_err').textContent=t('dev_fail')+': '+e.message}
+ };
 }
 
 async function route(){
@@ -1073,9 +1471,11 @@ async function route(){
   else if(h==='#/last')await scanView2('last');
   else if(h==='#/history')await history();
   else if(h==='#/settings')await settings();
+  else if(h==='#/dev'){if(info.dev)await devView();else await settings()}
   else await scanView();
  }catch(e){show(`<div class="empty">${t('err')}<br><span class="mut">${esc(e.message)}</span></div>`)}
 }
+document.addEventListener('click',e=>{const l=e.target.closest&&e.target.closest('#deeplbl.locked');if(l){e.preventDefault();const er=document.getElementById('err');if(er)er.textContent=t('vip_only')}});
 $('#back').onclick=()=>history.length>1?history.back():(location.hash='#/history');
 $('#reload').onclick=async()=>{cache=null;await route()};
 addEventListener('hashchange',route);
@@ -1086,6 +1486,7 @@ applyLook();route();
 """
 
 if __name__ == "__main__":
+    scrub_old_reports()
     print(f"WebScout {VERSION}  ->  http://127.0.0.1:{PORT}")
     print(f"Logs: {LOGS}")
     if not str(LOGS).startswith("/sdcard") and "storage" not in str(LOGS):
