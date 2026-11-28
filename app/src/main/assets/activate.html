@@ -6,11 +6,22 @@
 <title>WebScout</title>
 <style>
 :root{color-scheme:dark}
-html,body{margin:0;min-height:100%;background:#05070a;color:#e8ecf3;font-family:system-ui,sans-serif}
-.wrap{max-width:480px;margin:0 auto;padding:28px 18px 40px}
-h1{color:#ff4d6d;font-size:26px;margin:8px 0 6px}
-.mut{color:#8b93a7;font-size:14px;line-height:1.7;margin:6px 0 14px}
-.card{background:#151922;border:1px solid #252c3b;border-radius:16px;padding:16px;margin-top:14px}
+html,body{margin:0;min-height:100%;background:radial-gradient(circle at 50% 30%,#101620 0%,#05070a 70%);color:#e8ecf3;font-family:system-ui,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input{-webkit-user-select:text;user-select:text}
+.wrap{max-width:480px;margin:0 auto;padding:56px 18px 40px}
+.prog{margin:0 0 22px}
+.prog .row{display:flex;justify-content:space-between;direction:ltr;color:#8b93a7;font-size:13px;margin-bottom:6px}
+.track{height:8px;border-radius:99px;background:#151922;border:1px solid #252c3b;overflow:hidden}
+.fill{height:100%;width:0;background:linear-gradient(90deg,#0ea5e9,#38bdf8);box-shadow:0 0 12px rgba(56,189,248,.6);transition:width .4s}
+.stage{position:relative;width:min(300px,86vw);aspect-ratio:1/1;margin:0 auto}
+.shield{position:absolute;left:22%;top:22%;width:56%;height:56%;fill:rgba(56,189,248,.14);stroke:#38bdf8;stroke-width:1.4;filter:drop-shadow(0 0 8px #38bdf8);transition:filter .4s}
+.stage.safe .shield{filter:drop-shadow(0 0 22px #38bdf8)}
+.v{position:absolute;font:600 13px ui-monospace,Menlo,Consolas,monospace;direction:ltr;color:#ff4d6d;text-shadow:0 0 8px rgba(255,77,109,.8);cursor:pointer;padding:2px 4px;animation:jig 2.4s ease-in-out infinite}
+.v.gone{animation:none;opacity:0;transform:scale(2.2);transition:all .25s;pointer-events:none}
+@keyframes jig{0%,100%{transform:translate(0,0)}50%{transform:translate(var(--dx),var(--dy))}}
+.flash{position:absolute;width:46px;height:46px;margin:-23px 0 0 -23px;border-radius:50%;background:radial-gradient(circle,rgba(56,189,248,.95),transparent 70%);pointer-events:none;animation:fl .5s ease-out forwards}
+@keyframes fl{from{transform:scale(.2);opacity:1}to{transform:scale(2.4);opacity:0}}
+.card{background:#151922;border:1px solid #252c3b;border-radius:16px;padding:16px;margin-top:18px}
 .k{color:#8b93a7;font-size:13px;margin-bottom:6px}
 code{display:block;direction:ltr;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:15px;color:#3ddc97;background:#0c0f15;border:1px solid #252c3b;border-radius:10px;padding:12px;word-break:break-all;text-align:left}
 input{width:100%;box-sizing:border-box;direction:ltr;text-align:left;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;background:#0c0f15;color:#e8ecf3;border:1px solid #252c3b;border-radius:10px;padding:12px}
@@ -21,8 +32,8 @@ button.ghost{background:transparent;color:#ff8fa3;border:1px solid #ff4d6d}
 </head>
 <body>
 <div class="wrap">
-  <h1>تفعيل WebScout</h1>
-  <p class="mut">التطبيق يحتاج مفتاح تفعيل قبل ما يفتح. أرسل معرّف جهازك لمن أعطاك المفتاح، وألصق المفتاح اللي يرجعلك.</p>
+  <div class="prog"><div class="row"><span id="pct">0%</span><span id="cnt"></span></div><div class="track"><div class="fill" id="fill"></div></div></div>
+  <div class="stage" id="stage"><svg class="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg></div>
   <div class="card">
     <div class="k">معرّف جهازك</div>
     <code id="dev">...</code>
@@ -48,6 +59,55 @@ document.getElementById('go').onclick = () => {
   if (r === 'ok') { msg.textContent = 'تم التفعيل.'; return; }
   msg.textContent = MSG[r] || MSG.invalid;
 };
+
+/* ---- soft tap sound (synthesized, no file) ---- */
+let actx = null;
+function tapSound() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = 'sine'; o.frequency.value = 880;
+    g.gain.setValueAtTime(0.025, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + 0.06);
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.07);
+  } catch (e) {}
+}
+document.addEventListener('pointerdown', e => { if (e.target.closest && e.target.closest('button')) tapSound(); }, true);
+document.addEventListener('contextmenu', e => { if (!(e.target.closest && e.target.closest('input'))) e.preventDefault(); });
+document.addEventListener('copy', e => { if (!(e.target.closest && e.target.closest('input'))) e.preventDefault(); });
+
+/* ---- binary virus game: clear them all to fill the bar ---- */
+const stage = document.getElementById('stage');
+const fill = document.getElementById('fill'), pct = document.getElementById('pct'), cnt = document.getElementById('cnt');
+const N = 22; let left = N;
+const rnd = (a, b) => a + Math.random() * (b - a);
+function bits() { let s = ''; const n = 5 + Math.floor(Math.random() * 3); for (let i = 0; i < n; i++) s += Math.random() < .5 ? '0' : '1'; return s; }
+function update() {
+  const done = N - left, p = Math.round(done / N * 100);
+  fill.style.width = p + '%'; pct.textContent = p + '%'; cnt.textContent = done + ' / ' + N;
+  if (left === 0) { stage.classList.add('safe'); msg.textContent = 'تم تنظيف الجهاز.'; }
+}
+for (let i = 0; i < N; i++) {
+  let x, y;
+  do { x = rnd(4, 86); y = rnd(4, 86); } while (Math.hypot(x - 46, y - 46) < 26);
+  const el = document.createElement('span');
+  el.className = 'v'; el.textContent = bits();
+  el.style.left = x + '%'; el.style.top = y + '%';
+  el.style.animationDelay = (-Math.random() * 2.4) + 's';
+  el.style.setProperty('--dx', rnd(-10, 10) + 'px'); el.style.setProperty('--dy', rnd(-10, 10) + 'px');
+  el.addEventListener('pointerdown', e => {
+    if (el.classList.contains('gone')) return;
+    el.classList.add('gone'); tapSound();
+    const f = document.createElement('span');
+    f.className = 'flash';
+    f.style.left = (el.offsetLeft + el.offsetWidth / 2) + 'px';
+    f.style.top = (el.offsetTop + el.offsetHeight / 2) + 'px';
+    stage.appendChild(f); setTimeout(() => f.remove(), 520);
+    left--; update();
+  });
+  stage.appendChild(el);
+}
+update();
 </script>
 </body>
 </html>
