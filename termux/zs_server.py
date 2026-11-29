@@ -39,7 +39,7 @@ TARGET_RE = re.compile(r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MODULES = ["infra", "origin", "files", "dirs", "params", "tech", "vuln"]
 DEV_KEY = HOME / ".webscout-dev" / "license_private.pem"  # exists only on the developer's phone
-DEV_FEATURES = {"deep", "zap"}
+DEV_FEATURES = {"deep", "zap", "full"}
 DEVICE_RE = re.compile(r"^[0-9a-f]{8,32}$")
 NAME_RE = re.compile(base64.b64decode(b"VmxQXzEyfEFsbXVuaGFyaWZcdyp8TW9kZGVyfFlvdXNzZWZ8WmVyb1NwZWN0ZXJ8emVyb3NwZWN0ZXI=").decode(), re.I)  # encoded: keeps the words out of plain text
 CATCH_PORTS = (47931, 51337, 39119)
@@ -126,6 +126,60 @@ def list_scans():
         })
     return out
 
+
+def _norm_title(t):
+    return re.sub(r"[^a-z0-9]+", " ", str(t).lower()).strip()
+
+def _host_of(u):
+    from urllib.parse import urlparse
+    try:
+        return (urlparse(str(u)).hostname or "").lower()
+    except Exception:
+        return ""
+
+def _mode_of(folder, tool):
+    if tool == "ZAP":
+        return "zap"
+    try:
+        return "deep" if (folder / "mode.txt").read_text(encoding="utf-8").strip() == "deep" else "normal"
+    except OSError:
+        return "normal"
+
+def _findings_of(d):
+    fl = list(d.get("findings") or []) if isinstance(d.get("findings"), list) else []
+    if not fl:
+        for m in (d.get("report") or {}).get("modules") or []:
+            fl += m.get("findings") or []
+    return fl
+
+def annotate_shared(d, folder):
+    """Mark findings that other scans of the same site also found, by which engines found them."""
+    host = _host_of((d.get("summary") or {}).get("target", ""))
+    if not host:
+        return d
+    seen = {}
+    for _, dr in log_dirs():
+        for f in dr.glob("*.json"):
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if _host_of((r.get("summary") or {}).get("target", "")) != host:
+                continue
+            mode = _mode_of(dr, r.get("tool"))
+            for x in _findings_of(r):
+                k = (_norm_title(x.get("title") or x.get("name", "")), _host_of(x.get("url", "")))
+                seen.setdefault(k, set()).add(mode)
+    cur_mode = _mode_of(folder, d.get("tool"))
+    for x in _findings_of(d):
+        k = (_norm_title(x.get("title") or x.get("name", "")), _host_of(x.get("url", "")))
+        modes = seen.get(k, set()) | {cur_mode}
+        if modes >= {"normal", "deep", "zap"}:
+            x["shared_note"] = "تم العثور عليها بالطرق الثلاث المتاحة للبحث، وهذا دليل كبير على وجودها"
+        elif len(modes) >= 2:
+            names = {"normal": "المحرك العادي", "deep": "المحرك العميق", "zap": "ZAP"}
+            x["shared_note"] = "تم العثور عليها بـ" + " و".join(names[m] for m in ("normal", "deep", "zap") if m in modes)
+    return d
 
 def public_scan(d):
     """Strip internal fields from the raw data before serving it."""
@@ -236,6 +290,7 @@ def finalize(started):
     sanitize_reports(files, Run.catch_all)
     for p in files:
         shutil.copy2(p, dest / p.name)
+    (dest / "mode.txt").write_text("deep" if getattr(Run, "deep", False) else "normal", encoding="utf-8")
     shutil.rmtree(RUN_TMP, ignore_errors=True)
     Run.log.append(f"✔ Saved: {dest}")
     return f"log {n}"
@@ -492,6 +547,35 @@ def zap_start(target):
     return jid, None
 
 
+def full_run(target):
+    """الفحص الشامل: العادي ثم العميق ثم ZAP، واحد بعد الثاني."""
+    Run.full = True
+    try:
+        _full_run(target)
+    finally:
+        Run.full = False
+
+def _full_run(target):
+    def wait_idle():
+        while running():
+            time.sleep(2)
+    for deep in (False, True):
+        wait_idle()
+        ok, msg = start_run(target, ["all"], deep=deep)
+        if not ok:
+            Run.log.append("! " + str(msg))
+        time.sleep(2)
+        wait_idle()
+    jid, err = zap_start(target)
+    if jid:
+        end = time.time() + 7200
+        while time.time() < end:
+            with ZAP_LOCK:
+                st = ZAP_JOBS.get(jid, {}).get("state")
+            if st != "running":
+                break
+            time.sleep(5)
+
 def start_run(target, modules, deep=False):
     if not ZS_HOME.is_dir():
         return False, f"Scanner folder not found: {ZS_HOME}"
@@ -520,6 +604,7 @@ def start_run(target, modules, deep=False):
             return False, f"Could not start the scanner: {e}"
         Run.proc, Run.target, Run.started = proc, target, time.time()
         Run.ended, Run.code, Run.logname = None, None, None
+        Run.deep = bool(deep)
         Run.log.clear()
         Run.log.append(f"$ {target}")
         Run.catch_all = catch_all_check(target)
@@ -595,6 +680,7 @@ def run_status():
         "now": time.time(),
         "code": Run.code,
         "log_name": Run.logname,
+        "full": getattr(Run, "full", False),
         "log": list(Run.log)[-120:],
         "progress": progress_of(list(Run.log)[-300:]),
         "live": live_of(list(Run.log)[-400:]),
@@ -774,6 +860,11 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             p = find(m.group(1), "json")
             d = load(p) if p else None
+            if d is not None and p:
+                try:
+                    d = annotate_shared(d, p.parent)
+                except Exception:
+                    pass
             return self.json(public_scan(d)) if d is not None else self.json({"error": "not found"}, 404)
         m = re.match(r"^/report/([A-Za-z0-9]+)\.html$", path)
         if m:
@@ -819,6 +910,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "invalid target (http:// or https://)"}, 400)
             if not target_allowed(target):
                 return self.json({"error": "target is not allowed"}, 403)
+            if data.get("full") is True:
+                if not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", ""), "full"):
+                    return self.json({"error": "full scan needs a license with the full feature"}, 403)
+                if running():
+                    return self.json({"error": "A scan is already running"}, 409)
+                threading.Thread(target=full_run, args=(target,), daemon=True).start()
+                return self.json({"ok": True})
             if data.get("deep") is True and not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", "")):
                 return self.json({"error": "deep scan needs a VIP license"}, 403)
             mods = data.get("modules") or ["all"]
@@ -964,6 +1062,7 @@ details summary{cursor:pointer}
 .ak-boom{position:absolute;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid #c4b5fd;box-shadow:0 0 16px #a78bfa;pointer-events:none;animation:akb .5s ease-out forwards}
 @keyframes akb{from{transform:scale(.2);opacity:1}to{transform:scale(2.6);opacity:0}}
 .ak-bit{position:absolute;font:700 12px ui-monospace,Menlo,Consolas,monospace;color:#7dd3fc;text-shadow:0 0 6px #38bdf8;pointer-events:none;transform:translate(-50%,-50%)}
+.notif{position:fixed;left:50%;top:14px;transform:translateX(-50%);width:min(92vw,420px);background:#151922;border:1px solid #2a3142;border-radius:14px;padding:12px 14px;z-index:99;box-shadow:0 8px 24px rgba(0,0,0,.5);touch-action:pan-y;transition:transform .2s,opacity .2s;user-select:none;text-align:center;font-size:14px}
 .ring-pct{text-align:center;font-size:22px;font-weight:700;color:#38bdf8;margin:-2px 0 10px;font-variant-numeric:tabular-nums}
 .sysgrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:12px}.sbar .sl{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}.sbar .sl b{color:#38bdf8;font-variant-numeric:tabular-nums}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -1135,10 +1234,12 @@ function waitVals(st){
  return {pct:pct};
 }
 const bar=(id,v)=>`<div class="sbar"><div class="sl"><span>${id}</span><b id="sv_${id}">${v==null?'—':v+'%'}</b></div><div class="bar"><i id="si_${id}" style="width:${v==null?0:v}%"></i></div></div>`;
+const AK_SCENE='<div class="ak" id="ak"><div class="ak-halo" id="akhalo"></div><svg class="ak-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg></div>';
+const PLAIN_SHIELD='<svg class="ak-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg>';
 function waitHTML(st){
  const v=waitVals(st);
  return `<div class="wait">
-  <div class="energy" id="wring"><div class="ak" id="ak"><div class="ak-halo" id="akhalo"></div><svg class="ak-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg></div></div>
+  <div class="energy" id="wring">${st.full?AK_SCENE:PLAIN_SHIELD}</div>
   <div class="ring-pct" id="wpct">${v.pct!=null?Math.round(v.pct)+'%':''}</div>
   <div class="sysgrid">${bar('CPU',null)}${bar('GPU',null)}${bar('RAM',null)}</div>
   <p class="mut" id="snote" style="text-align:center;margin:6px 0 0;font-size:12px"></p>
@@ -1163,10 +1264,14 @@ function updateWait(st){
   pollStats();
 }
 
-const AK_VIRUS='<svg viewBox="0 0 64 64"><defs><radialGradient id="akg" cx="38%" cy="32%"><stop offset="0" stop-color="#ddd6fe"/><stop offset=".5" stop-color="#7c3aed"/><stop offset="1" stop-color="#2e1065"/></radialGradient></defs>'
- + [0,25.7,51.4,77.1,102.8,128.6,154.3,180,205.7,231.4,257.1,282.8,308.6,334.3].map(a=>{const r=Math.PI*a/180,c=Math.cos(r),d=Math.sin(r);return `<line x1="${32+c*17}" y1="${32+d*17}" x2="${32+c*25}" y2="${32+d*25}" stroke="#a78bfa" stroke-width="2.4"/><circle cx="${32+c*27}" cy="${32+d*27}" r="3.2" fill="#ddd6fe"/>`}).join('')
- + '<circle cx="32" cy="32" r="17" fill="url(#akg)"/><ellipse cx="26" cy="26" rx="6" ry="3.5" fill="#fff" opacity=".3"/>'
- + '<circle cx="29" cy="35" r="2" fill="#f0abfc" opacity=".6"/><circle cx="37" cy="30" r="1.5" fill="#f0abfc" opacity=".5"/></svg>';
+const AK_PAL=[{l:'#ffd1dc',m:'#ff4d6d',d:'#7f0a24',s:'#ff8fa3'},{l:'#fed7aa',m:'#f97316',d:'#7c2d12',s:'#fb923c'},{l:'#fef08a',m:'#eab308',d:'#713f12',s:'#facc15'},{l:'#bbf7d0',m:'#22c55e',d:'#14532d',s:'#4ade80'},{l:'#a5f3fc',m:'#06b6d4',d:'#164e63',s:'#22d3ee'},{l:'#ddd6fe',m:'#7c3aed',d:'#2e1065',s:'#a78bfa'},{l:'#fbcfe8',m:'#db2777',d:'#831843',s:'#f472b6'}];
+function akVirus(p){
+ const id='akg'+Math.floor(Math.random()*1e9);
+ let s='<svg viewBox="0 0 64 64"><defs><radialGradient id="'+id+'" cx="38%" cy="32%"><stop offset="0" stop-color="'+p.l+'"/><stop offset=".5" stop-color="'+p.m+'"/><stop offset="1" stop-color="'+p.d+'"/></radialGradient></defs>';
+ for(let i=0;i<14;i++){const r=Math.PI*(i*360/14)/180,c=Math.cos(r),d=Math.sin(r);s+='<line x1="'+(32+c*17)+'" y1="'+(32+d*17)+'" x2="'+(32+c*25)+'" y2="'+(32+d*25)+'" stroke="'+p.s+'" stroke-width="2.4"/><circle cx="'+(32+c*27)+'" cy="'+(32+d*27)+'" r="3.2" fill="'+p.l+'"/>';}
+ s+='<circle cx="32" cy="32" r="17" fill="url(#'+id+')"/><ellipse cx="26" cy="26" rx="6" ry="3.5" fill="#fff" opacity=".3"/><circle cx="29" cy="35" r="2" fill="'+p.l+'" opacity=".6"/><circle cx="37" cy="30" r="1.5" fill="'+p.l+'" opacity=".5"/></svg>';
+ return s;
+}
 function startAttack(){
  const root=document.getElementById('ak'); if(!root)return;
  const halo=document.getElementById('akhalo');
@@ -1176,18 +1281,18 @@ function startAttack(){
  function spawn(){
   if(!document.getElementById('ak'))return;
   const a=Math.random()*Math.PI*2, ja=a+rnd(-.2,.2);
-  const el=document.createElement('span'); el.className='ak-v'; el.innerHTML=AK_VIRUS;
+  const el=document.createElement('span'); el.className='ak-v'; const pal=AK_PAL[Math.floor(Math.random()*AK_PAL.length)]; el.innerHTML=akVirus(pal);
   root.appendChild(el);
-  act.push({el,sx:C+RS*Math.cos(a),sy:C+RS*Math.sin(a),tx:C+RH*Math.cos(ja),ty:C+RH*Math.sin(ja),t0:performance.now(),d:rnd(2600,3800),st:'fly'});
+  act.push({el,pal,sx:C+RS*Math.cos(a),sy:C+RS*Math.sin(a),tx:C+RH*Math.cos(ja),ty:C+RH*Math.sin(ja),t0:performance.now(),d:rnd(2600,3800),st:'fly'});
  }
  function impact(v){
   v.st='dead';
   halo.classList.add('hit'); setTimeout(()=>halo.classList.remove('hit'),220);
   const bx=v.tx, by=v.ty;
-  const boom=document.createElement('span'); boom.className='ak-boom';
+  const boom=document.createElement('span'); boom.className='ak-boom'; boom.style.borderColor=v.pal.s; boom.style.boxShadow='0 0 16px '+v.pal.m;
   boom.style.left=bx+'%'; boom.style.top=by+'%'; root.appendChild(boom); setTimeout(()=>boom.remove(),520);
   for(let i=0;i<8;i++){
-   const b=document.createElement('span'); b.className='ak-bit'; b.textContent=bit();
+   const b=document.createElement('span'); b.className='ak-bit'; b.textContent=bit(); b.style.color=v.pal.s; b.style.textShadow='0 0 6px '+v.pal.m;
    b.style.left=bx+'%'; b.style.top=by+'%'; root.appendChild(b);
    const ang=Math.random()*Math.PI*2, dist=rnd(28,60);
    const an=b.animate([{transform:'translate(-50%,-50%)',opacity:1},{transform:`translate(calc(-50% + ${Math.cos(ang)*dist}px),calc(-50% + ${Math.sin(ang)*dist}px))`,opacity:0}],{duration:800,easing:'ease-out'});
@@ -1196,7 +1301,7 @@ function startAttack(){
   v.el.classList.add('dead'); setTimeout(()=>v.el.remove(),280);
   setTimeout(spawn,rnd(500,1200));
  }
- function tick(now){
+ function tick(now){ if(!root.isConnected)return;
   if(!document.getElementById('ak'))return;
   for(const v of act){
    if(v.st!=='fly')continue;
@@ -1210,10 +1315,29 @@ function startAttack(){
  for(let i=0;i<3;i++)setTimeout(spawn,i*800);
  requestAnimationFrame(tick);
 }
+let wasRun=false;
+function notify(text,ok){
+ const n=document.createElement('div');
+ n.className='notif'; n.textContent=text; n.style.borderColor=ok?'#22c55e':'#ff4d6d';
+ document.body.appendChild(n);
+ let sx=0,dx=0,drag=false;
+ n.onpointerdown=e=>{sx=e.clientX;drag=true;try{n.setPointerCapture(e.pointerId)}catch(x){}};
+ n.onpointermove=e=>{if(!drag)return;dx=e.clientX-sx;n.style.transform='translate(calc(-50% + '+dx+'px),0)';n.style.opacity=String(Math.max(.2,1-Math.abs(dx)/300))};
+ const end=()=>{if(!drag)return;drag=false;
+  if(Math.abs(dx)>90){n.style.transform='translate(calc(-50% + '+(dx>0?'120vw':'-120vw')+'),0)';n.style.opacity='0';setTimeout(()=>n.remove(),220)}
+  else{n.style.transform='translateX(-50%)';n.style.opacity='1'}
+  dx=0};
+ n.onpointerup=end; n.onpointercancel=end;
+}
+function trackRun(st){
+ if(st.running){wasRun=true;return}
+ if(wasRun){wasRun=false;notify(st.code===0?(lang==='ar'?'اكتمل الفحص ✔':'Scan complete ✔'):(lang==='ar'?'انتهى الفحص بخطأ':'Scan ended with an error'),st.code===0)}
+}
 function renderRun(){
  const box=$('#runbox');if(!box)return;check();
  const st=gstate;if(!st||!st.started){box.style.display='none';return}
  box.style.display='block';
+ trackRun(st);
  let head;
  if(st.running)head=`<span class="spin big"></span><b class="c-medium">${t('running')}</b>`;
  else{
@@ -1243,7 +1367,7 @@ async function scanView(){
   <label class="chk${canDeep?'':' locked'}" id="deeplbl"><input type="checkbox" id="deep"${canDeep?'':' disabled'}><span>${t('deep')}</span>${canDeep?'':'<em class="vip">&#128274; VIP</em>'}</label>
   <label class="chk"><input type="checkbox" id="auth"><span>${t('auth')}</span></label>
   <button class="btn" id="go" disabled style="width:100%">${t('start')}</button>
-  ${licFeatures().includes('zap')?`<button class="btn ghost" id="zapgo" style="width:100%;margin-top:8px">${lang==='ar'?'فحص ZAP':'ZAP scan'}</button><div id="zapout"></div>`:''}
+  ${licFeatures().includes('zap')?`<button class="btn ghost" id="zapgo" style="width:100%;margin-top:8px">${lang==='ar'?'فحص ZAP':'ZAP scan'}</button><div id="zapout"></div>`:''}${licFeatures().includes('full')?`<button class="btn" id="fullgo" style="width:100%;margin-top:8px">${lang==='ar'?'الفحص الشامل (VIP)':'Full scan (VIP)'}</button>`:''}
   <p id="err" style="color:var(--critical);margin:10px 0 0"></p></div>
   <div class="card" id="runbox" style="display:none">
    <div class="row sp"><div class="row" id="rhead"></div><button class="btn ghost" id="stop" style="display:none;padding:8px 14px">${t('stop')}</button></div>
@@ -1253,16 +1377,27 @@ async function scanView(){
  $('#mods').onclick=e=>{const k=e.target.dataset&&e.target.dataset.k;if(!k)return;
   if(k==='all')sel=new Set(['all']);else{sel.delete('all');sel.has(k)?sel.delete(k):sel.add(k);if(!sel.size)sel=new Set(['all'])}drawMods()};
  $('#tg').oninput=check;$('#auth').onchange=check;
+ if($('#fullgo'))$('#fullgo').onclick=async()=>{
+  $('#err').textContent='';
+  if(!$('#auth').checked){$('#err').textContent=lang==='ar'?'لازم تأكد الإذن أولاً':'Confirm authorization first';return}
+  try{
+   await post('/api/run',{target:$('#tg').value.trim(),modules:['all'],authorized:true,full:true});
+   $('#err').textContent=lang==='ar'?'الفحص الشامل شغّال (عادي ثم عميق ثم ZAP)...':'Full scan running (normal, deep, then ZAP)...';
+   const _unused=`<p class="mut">${lang==='ar'?'الفحص الشامل شغّال (عادي ثم عميق ثم ZAP)...':'Full scan running (normal, deep, then ZAP)...'}</p>`;
+   await gpoll();window.scrollTo(0,0);
+  }catch(e){$('#err').textContent=e.message}
+ };
  if($('#zapgo'))$('#zapgo').onclick=async()=>{
   const tgt=$('#tg').value.trim();$('#err').textContent='';$('#zapout').innerHTML='';
   if(!$('#auth').checked){$('#err').textContent=lang==='ar'?'لازم تأكد الإذن أولاً':'Confirm authorization first';return}
   let r;try{r=await post('/api/zap/start',{target:tgt,authorized:true})}catch(e){$('#err').textContent=e.message;return}
-  $('#zapout').innerHTML=`<p class="mut">${lang==='ar'?'فحص ZAP شغّال...':'ZAP scan running...'}</p>`;
+  $('#zapout').innerHTML=`<div class="energy">${AK_SCENE}</div>`;startAttack();
   for(;;){
    await new Promise(res=>setTimeout(res,3000));
    let j;try{j=await api('/api/zap/job/'+r.id)}catch(e){$('#zapout').innerHTML=`<p style="color:var(--critical)">${esc(e.message)}</p>`;break}
    if(j.state==='running')continue;
    $('#zapout').innerHTML=j.state==='error'?`<p style="color:var(--critical)">${esc(j.error||'')}</p>`:zapTable(j.alerts||[]);
+   notify(j.state==='error'?(lang==='ar'?'انتهى فحص ZAP بخطأ':'ZAP ended with an error'):(lang==='ar'?'اكتمل فحص ZAP':'ZAP scan complete'),j.state!=='error');
    break;
   }
  };
@@ -1354,7 +1489,7 @@ const txt=v=>typeof v==='object'?JSON.stringify(v,null,2):String(v);
 function normSev(v){v=String(v||'info').toLowerCase();if(v.startsWith('crit'))return 'critical';if(v==='informational')return 'info';if(v==='moderate')return 'medium';return SEV.includes(v)?v:'info'}
 function tipFor(s){for(const [re,ar,en] of TIPS){if(re.test(s))return lang==='ar'?ar:en}return lang==='ar'?TIP_DEFAULT[0]:TIP_DEFAULT[1]}
 function findingHTML(f){
- const used=new Set(['severity']);
+ const used=new Set(['severity','shared_note']);
  const [kt,title]=pick(f,['title','name','label','vuln_type','type','category','check','rule','rule_id','id','kind']);if(kt)used.add(kt);
  const [kc,cat]=pick(f,['type','category','kind','check','vuln_type']);
  const [kl,loc]=pick(f,['url','target','location','path','endpoint','uri']);if(kl)used.add(kl);
@@ -1372,6 +1507,7 @@ function findingHTML(f){
  const fixHTML=fix!==''?`<p class="v" dir="auto">${esc(txt(fix))}</p>`
   :`<p class="v" dir="auto">${esc(tipFor(tstr+' '+txt(cat||'')+' '+txt(loc||'')))} <span class="mut">(${t('f_tip')})</span></p>`;
  return `<div class="card f ${sev}"><div class="row sp"><b dir="auto">${esc(tstr)}</b><span class="chip c-${sev}">${sevName(sev)}</span></div>${sub}
+  ${f.shared_note?`<p class="v" dir="auto" style="margin-top:8px;color:#38bdf8">&#10004; ${esc(f.shared_note)}</p>`:''}
   ${desc?`<p class="v" dir="auto" style="margin-top:8px">${esc(txt(desc))}</p>`:''}
   <div class="k">${t('f_loc')}</div><div class="ltr v">${where}</div>
   <div class="k">${t('f_ev')}</div>${evHTML}
@@ -1446,6 +1582,7 @@ async function devView(){
   <label class="lbl">${t('dev_feat')}</label>
   <label class="chk"><input type="checkbox" id="dev_f_deep" checked><span>${t('dev_f_deep')}</span></label>
   <label class="chk"><input type="checkbox" id="dev_f_zap"><span>${lang==='ar'?'فحص ZAP':'ZAP scan'}</span></label>
+  <label class="chk"><input type="checkbox" id="dev_f_full"><span>${lang==='ar'?'الفحص الشامل':'Full scan'}</span></label>
   <label class="lbl">${lang==='ar'?'نص للمستخدمين (انسخه وأرسله)':'Text for users (copy and send)'}</label><textarea id="dev_txt" class="inp" rows="4" style="width:100%;box-sizing:border-box"></textarea><button class="btn ghost" id="dev_txtcopy" style="width:100%">${lang==='ar'?'نسخ النص':'Copy text'}</button>
   <p class="mut" style="margin:10px 0">${t('dev_hint')}</p>
   <button class="btn" id="dev_go" style="width:100%">${t('dev_gen')}</button>
@@ -1456,7 +1593,7 @@ async function devView(){
   try{
    const dv=$('#dev_days').value.trim();const days=dv===''?NaN:Number(dv);
    if(!Number.isInteger(days)||days<0||days>3650){$('#dev_err').textContent=lang==='ar'?'المدة لازم تكون رقم من 0 لـ 3650 (0 = بدون حد)':'Days must be 0 to 3650 (0 = no expiry)';return}
-   const feats=[];if($('#dev_f_deep').checked)feats.push('deep');if($('#dev_f_zap').checked)feats.push('zap');
+   const feats=[];if($('#dev_f_deep').checked)feats.push('deep');if($('#dev_f_zap').checked)feats.push('zap');if($('#dev_f_full').checked)feats.push('full');
    const r=await post('/api/dev/keygen',{device:$('#dev_d').value.trim().toLowerCase(),days:days,features:feats});
    $('#dev_out').innerHTML=`<div class="k">${t('dev_key')}</div><pre class="ltr" id="dev_key">${esc(r.key)}</pre><button class="btn ghost" id="dev_copy" style="width:100%">${t('dev_copy')}</button>`;
    $('#dev_copy').onclick=()=>{try{Android.copy(r.key)}catch(e){try{navigator.clipboard.writeText(r.key)}catch(e2){}}};
