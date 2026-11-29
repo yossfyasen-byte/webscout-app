@@ -266,6 +266,76 @@ def scrub_old_reports():
             pass
 
 
+def _probe(url):
+    import urllib.request, urllib.error
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "WebScout"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(65536)
+        except Exception:
+            body = b""
+        return e.code, body
+    except Exception:
+        return None, b""
+
+def _is_html(b):
+    h = b[:600].lower()
+    return b"<html" in h or b"<!doctype" in h
+
+def filter_soft404(files, target):
+    """Drop findings whose 'evidence' is just the site's normal HTML page (the site answers every path)."""
+    import secrets
+    from collections import Counter
+    base = target.rstrip("/")
+    rnd_status, rnd_body = _probe(base + "/zs-" + secrets.token_hex(6) + "-nf")
+    if rnd_status is None:
+        return 0
+    cache = {}
+    def soft(u):
+        if u not in cache:
+            st, body = _probe(u)
+            cache[u] = (st == rnd_status and _is_html(body) and _is_html(rnd_body)
+                        and abs(len(body) - len(rnd_body)) <= max(200, 0.1 * len(rnd_body)))
+        return cache[u]
+    total = 0
+    for p in files:
+        if p.suffix != ".json":
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        removed = 0
+        def keep(f):
+            nonlocal removed
+            u = str(f.get("url") or "")
+            if not u.startswith("http") or (len(cache) >= 80 and u not in cache):
+                return True
+            if soft(u):
+                removed += 1
+                return False
+            return True
+        mods = [m for m in ((data.get("report") or {}).get("modules") or []) if isinstance(m, dict)]
+        for m in mods:
+            if isinstance(m.get("findings"), list):
+                m["findings"] = [f for f in m["findings"] if keep(f)]
+        top = isinstance(data.get("findings"), list)
+        if top:
+            data["findings"] = [f for f in data["findings"] if keep(f)]
+        if not removed:
+            continue
+        total += removed
+        allf = [f for m in mods for f in (m.get("findings") or [])] + (data["findings"] if top else [])
+        counts = Counter(str(f.get("severity", "info")) for f in allf)
+        if isinstance(data.get("summary"), dict):
+            data["summary"]["severity_counts"] = {k: counts.get(k, 0) for k in ("critical", "high", "medium", "low", "info")}
+            data["summary"]["filtered_false_positives"] = removed
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return total
+
 def finalize(started):
     """Move report files into a log N folder on phone storage."""
     global LOGS
@@ -287,6 +357,10 @@ def finalize(started):
     n = max([x for x, _ in log_dirs()] or [0]) + 1
     dest = LOGS / f"log {n}"
     dest.mkdir()
+    try:
+        filter_soft404(files, Run.target)
+    except Exception:
+        pass
     sanitize_reports(files, Run.catch_all)
     for p in files:
         shutil.copy2(p, dest / p.name)
@@ -547,15 +621,67 @@ def zap_start(target):
     return jid, None
 
 
+def tag_group(name, gid):
+    """Mark a finished run's folder as part of a full scan group."""
+    if name:
+        try:
+            (LOGS / name / "group.txt").write_text(gid, encoding="utf-8")
+        except OSError:
+            pass
+
+def group_report(gid):
+    """ادمج نتائج الفحص الشامل: كل أداة لحالها، وبعدين المدمج بدون تكرار مع ملاحظة مين لقاها."""
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    names = {"normal": "العادي", "deep": "العميق", "zap": "ZAP"}
+    sections = {"normal": [], "deep": [], "zap": []}
+    merged = {}
+    for _, dr in log_dirs():
+        try:
+            if (dr / "group.txt").read_text(encoding="utf-8").strip() != gid:
+                continue
+        except OSError:
+            continue
+        for f in dr.glob("*.json"):
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            tag = _mode_of(dr, r.get("tool"))
+            for x in _findings_of(r):
+                title = str(x.get("title") or x.get("name") or "")
+                sev = str(x.get("severity", "info")).lower()
+                url = str(x.get("url", ""))
+                item = {"title": title, "severity": sev, "url": url, "tool": tag}
+                sections.setdefault(tag, []).append(item)
+                k = (_norm_title(title), _host_of(url))
+                m = merged.setdefault(k, {"title": title, "severity": sev, "url": url, "tools": set()})
+                m["tools"].add(tag)
+                if order.get(sev, 9) < order.get(m["severity"], 9):
+                    m["severity"] = sev
+    out = []
+    for m in merged.values():
+        tools = [t for t in ("normal", "deep", "zap") if t in m["tools"]]
+        if len(tools) >= 3:
+            note = "ثغرة مشتركة عثر عليها الفحص العميق والفحص العادي وZAP"
+        elif len(tools) == 2:
+            note = "ثغرة مشتركة عثر عليها " + " و".join(names[t] for t in tools)
+        else:
+            note = "عثر عليها " + names[tools[0]] + " فقط"
+        out.append({"title": m["title"], "severity": m["severity"], "url": m["url"], "tools": tools, "note": note})
+    for k in sections:
+        sections[k].sort(key=lambda x: order.get(x["severity"], 9))
+    out.sort(key=lambda x: order.get(x["severity"], 9))
+    return {"sections": sections, "merged": out, "count": len(out)}
+
 def full_run(target):
     """الفحص الشامل: العادي ثم العميق ثم ZAP، واحد بعد الثاني."""
     Run.full = True
     try:
-        _full_run(target)
+        _full_run(target, os.urandom(6).hex())
     finally:
         Run.full = False
 
-def _full_run(target):
+def _full_run(target, gid):
     def wait_idle():
         while running():
             time.sleep(2)
@@ -566,6 +692,7 @@ def _full_run(target):
             Run.log.append("! " + str(msg))
         time.sleep(2)
         wait_idle()
+        tag_group(Run.logname, gid)
     jid, err = zap_start(target)
     if jid:
         end = time.time() + 7200
@@ -724,6 +851,7 @@ def delete_scans(ids):
     return len(removed)
 
 
+FIX_CSS = "<style>html,body{overflow-x:hidden!important;max-width:100vw}*{max-width:100%;box-sizing:border-box}pre,code{white-space:pre-wrap;word-break:break-word}</style>"
 REPORT_CSS = """<style>
 html,body{background:#000!important;color:#f0f0f5}
 body{padding-bottom:40px}
@@ -856,6 +984,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(list_scans())
         if path == "/api/run":
             return self.json(run_status())
+        m = re.match(r"^/api/group/([A-Za-z0-9]+)$", path)
+        if m:
+            return self.json(group_report(m.group(1)))
         m = re.match(r"^/api/scan/([A-Za-z0-9]+)$", path)
         if m:
             p = find(m.group(1), "json")
@@ -865,13 +996,15 @@ class Handler(BaseHTTPRequestHandler):
                     d = annotate_shared(d, p.parent)
                 except Exception:
                     pass
+            if d is not None and p and (p.parent / "group.txt").is_file():
+                d["group"] = (p.parent / "group.txt").read_text(encoding="utf-8").strip()
             return self.json(public_scan(d)) if d is not None else self.json({"error": "not found"}, 404)
         m = re.match(r"^/report/([A-Za-z0-9]+)\.html$", path)
         if m:
             p = find(m.group(1), "html")
             if p:
                 html = p.read_text(encoding="utf-8", errors="replace")
-                html = html.replace("</head>", REPORT_CSS + "</head>", 1) if "</head>" in html else REPORT_CSS + html
+                html = html.replace("</head>", REPORT_CSS + FIX_CSS + "</head>", 1) if "</head>" in html else REPORT_CSS + FIX_CSS + html
                 tail = report_script()
                 html = html.replace("</body>", tail + "</body>", 1) if "</body>" in html else html + tail
                 return self.send(200, html.encode("utf-8"), "text/html; charset=utf-8")
@@ -1052,11 +1185,11 @@ details summary{cursor:pointer}
 .energy::after{content:"";position:absolute;inset:-10px;border-radius:50%;border:3px solid transparent;border-top-color:#38bdf8;border-right-color:rgba(56,189,248,.35);box-shadow:0 0 18px rgba(56,189,248,.6);animation:spin 1.2s linear infinite}
 .shield{width:50px;height:50px;fill:rgba(56,189,248,.18);stroke:#38bdf8;stroke-width:1.6;filter:drop-shadow(0 0 6px #38bdf8);animation:shieldblink 1.4s ease-in-out infinite}
 .ak{position:absolute;inset:0}
-.ak-halo{position:absolute;left:50%;top:50%;width:52%;height:52%;transform:translate(-50%,-50%);border-radius:50%;border:2px solid rgba(56,189,248,.7);box-shadow:0 0 18px rgba(56,189,248,.6),inset 0 0 18px rgba(56,189,248,.35);animation:akp 2s ease-in-out infinite;transition:box-shadow .2s}
+.ak-halo{position:absolute;left:50%;top:50%;width:52%;height:52%;transform:translate(-50%,-50%);border-radius:50%;border:none;box-shadow:0 0 18px rgba(56,189,248,.6),inset 0 0 18px rgba(56,189,248,.35);animation:akp 2s ease-in-out infinite;transition:box-shadow .2s}
 .ak-halo.hit{box-shadow:0 0 38px #38bdf8,inset 0 0 30px #38bdf8}
 @keyframes akp{0%,100%{opacity:.55}50%{opacity:1}}
 .ak-shield{position:absolute;left:25%;top:25%;width:50%;height:50%;fill:rgba(56,189,248,.14);stroke:#38bdf8;stroke-width:1.2;filter:drop-shadow(0 0 8px #38bdf8)}
-.ak-v{position:absolute;width:30px;height:30px;margin:-15px 0 0 -15px;filter:drop-shadow(0 0 5px rgba(167,139,250,.7))}
+.ak-v{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px}
 .ak-v svg{width:100%;height:100%;display:block}
 .ak-v.dead{opacity:0;transform:scale(1.9);transition:transform .25s ease-out,opacity .25s}
 .ak-boom{position:absolute;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid #c4b5fd;box-shadow:0 0 16px #a78bfa;pointer-events:none;animation:akb .5s ease-out forwards}
@@ -1191,8 +1324,23 @@ async function scans(force){if(!cache||force)cache=await api('/api/scans');retur
 
 /* ---------- شريط الفحص (يظهر بكل الصفحات) ---------- */
 let doneUntil=0;
+function attachBarSwipe(b){
+ let sx=0,dx=0,drag=false,moved=false;
+ b.addEventListener('pointerdown',e=>{sx=e.clientX;drag=true;moved=false;dx=0});
+ b.addEventListener('pointermove',e=>{if(!drag)return;dx=e.clientX-sx;if(Math.abs(dx)>8)moved=true;
+  if(moved){b.style.transform='translateX('+dx+'px)';b.style.opacity=String(Math.max(.2,1-Math.abs(dx)/300))}});
+ const end=()=>{if(!drag)return;drag=false;
+  if(moved&&Math.abs(dx)>90){
+   b.style.transition='transform .2s,opacity .2s';b.style.transform='translateX('+(dx>0?'120vw':'-120vw')+')';b.style.opacity='0';
+   setTimeout(()=>{b.style.display='none';b.style.transform='';b.style.opacity='';b.style.transition='';doneUntil=0},200);
+  }else{b.style.transform='';b.style.opacity=''}
+  dx=0};
+ b.addEventListener('pointerup',end);b.addEventListener('pointercancel',end);
+ b.addEventListener('click',e=>{if(moved){e.preventDefault();e.stopPropagation();moved=false}},true);
+}
 function drawBar(){
  const b=$('#runbar');const st=gstate;
+ if(b&&!b.dataset.sw){b.dataset.sw='1';attachBarSwipe(b)}
  if(st&&st.running){
   b.className='';b.style.display='flex';b.href='#/';
   if(b.dataset.k!=='run'){b.dataset.k='run';
@@ -1266,11 +1414,11 @@ function updateWait(st){
 
 const AK_PAL=[{l:'#ffd1dc',m:'#ff4d6d',d:'#7f0a24',s:'#ff8fa3'},{l:'#fed7aa',m:'#f97316',d:'#7c2d12',s:'#fb923c'},{l:'#fef08a',m:'#eab308',d:'#713f12',s:'#facc15'},{l:'#bbf7d0',m:'#22c55e',d:'#14532d',s:'#4ade80'},{l:'#a5f3fc',m:'#06b6d4',d:'#164e63',s:'#22d3ee'},{l:'#ddd6fe',m:'#7c3aed',d:'#2e1065',s:'#a78bfa'},{l:'#fbcfe8',m:'#db2777',d:'#831843',s:'#f472b6'}];
 function akVirus(p){
- const id='akg'+Math.floor(Math.random()*1e9);
- let s='<svg viewBox="0 0 64 64"><defs><radialGradient id="'+id+'" cx="38%" cy="32%"><stop offset="0" stop-color="'+p.l+'"/><stop offset=".5" stop-color="'+p.m+'"/><stop offset="1" stop-color="'+p.d+'"/></radialGradient></defs>';
- for(let i=0;i<14;i++){const r=Math.PI*(i*360/14)/180,c=Math.cos(r),d=Math.sin(r);s+='<line x1="'+(32+c*17)+'" y1="'+(32+d*17)+'" x2="'+(32+c*25)+'" y2="'+(32+d*25)+'" stroke="'+p.s+'" stroke-width="2.4"/><circle cx="'+(32+c*27)+'" cy="'+(32+d*27)+'" r="3.2" fill="'+p.l+'"/>';}
- s+='<circle cx="32" cy="32" r="17" fill="url(#'+id+')"/><ellipse cx="26" cy="26" rx="6" ry="3.5" fill="#fff" opacity=".3"/><circle cx="29" cy="35" r="2" fill="'+p.l+'" opacity=".6"/><circle cx="37" cy="30" r="1.5" fill="'+p.l+'" opacity=".5"/></svg>';
- return s;
+ const id='akd'+Math.floor(Math.random()*1e9);
+ return '<svg viewBox="0 0 64 64"><defs><radialGradient id="'+id+'"><stop offset="0" stop-color="'+p.m+'" stop-opacity=".9"/><stop offset=".45" stop-color="'+p.m+'" stop-opacity=".35"/><stop offset="1" stop-color="'+p.m+'" stop-opacity="0"/></radialGradient></defs>'
+  + '<circle cx="32" cy="32" r="30" fill="url(#'+id+')"/>'
+  + '<circle cx="32" cy="32" r="16" fill="none" stroke="'+p.m+'" stroke-width="2" opacity=".7"/>'
+  + '<circle cx="32" cy="32" r="6" fill="'+p.m+'"/><circle cx="32" cy="32" r="3" fill="#fff"/></svg>';
 }
 function startAttack(){
  const root=document.getElementById('ak'); if(!root)return;
@@ -1337,8 +1485,7 @@ function renderRun(){
  const box=$('#runbox');if(!box)return;check();
  const st=gstate;if(!st||!st.started){box.style.display='none';return}
  box.style.display='block';
- trackRun(st);
- let head;
+  let head;
  if(st.running)head=`<span class="spin big"></span><b class="c-medium">${t('running')}</b>`;
  else{
   const k=st.code===0?'s_done':STOPPED.includes(st.code)?'s_stop':st.code===2?'s_cfg':st.code===3?'s_auth':'s_err';
@@ -1397,7 +1544,6 @@ async function scanView(){
    let j;try{j=await api('/api/zap/job/'+r.id)}catch(e){$('#zapout').innerHTML=`<p style="color:var(--critical)">${esc(e.message)}</p>`;break}
    if(j.state==='running')continue;
    $('#zapout').innerHTML=j.state==='error'?`<p style="color:var(--critical)">${esc(j.error||'')}</p>`:zapTable(j.alerts||[]);
-   notify(j.state==='error'?(lang==='ar'?'انتهى فحص ZAP بخطأ':'ZAP ended with an error'):(lang==='ar'?'اكتمل فحص ZAP':'ZAP scan complete'),j.state!=='error');
    break;
   }
  };
@@ -1514,11 +1660,21 @@ function findingHTML(f){
   <div class="k">${t('f_fix')}</div>${fixHTML}
   ${Object.keys(rest).length?`<details style="margin-top:10px"><summary class="mut">${t('f_more')}</summary><pre style="margin-top:8px">${esc(JSON.stringify(rest,null,2))}</pre></details>`:''}</div>`;
 }
+async function openGroup(){
+ const out=$('#grpout'); if(!out||!curScan||!curScan.group)return;
+ out.innerHTML='<p class="mut">...</p>';
+ const g=await api('/api/group/'+curScan.group);
+ const row=x=>`<div class="card f ${esc(x.severity)}"><div class="row sp"><b dir="auto">${esc(x.title||'')}</b><span class="chip c-${esc(x.severity)}">${sevName(normSev(x.severity))}</span></div><div class="mut ltr">${esc(x.url||'')}</div></div>`;
+ const sec=(title,list)=>`<h3 style="margin:14px 0 6px">${title} (${list.length})</h3>${list.length?list.map(row).join(''):'<p class="mut">لا شي</p>'}`;
+ out.innerHTML=sec('نتيجة الفحص العادي',g.sections.normal||[])+sec('نتيجة الفحص العميق',g.sections.deep||[])+sec('نتيجة ZAP',g.sections.zap||[])
+  +`<h3 style="margin:14px 0 6px">المدمج بدون تكرار (${g.count})</h3>`
+  +(g.merged||[]).map(m=>`<div class="card f ${esc(m.severity)}"><div class="row sp"><b dir="auto">${esc(m.title)}</b><span class="chip c-${esc(m.severity)}">${sevName(normSev(m.severity))}</span></div><div class="mut ltr">${esc(m.url)}</div><p class="v" dir="auto" style="color:#38bdf8">&#10004; ${esc(m.note)}</p></div>`).join('');
+}
 function drawFindings(){
  const d=curScan;if(!d)return;
  const all=(Array.isArray(d.findings)?d.findings:[]).slice().sort((a,b)=>SEV.indexOf(normSev(a.severity))-SEV.indexOf(normSev(b.severity)));
  const fl=fsev?all.filter(f=>normSev(f.severity)===fsev):all;
- $('#fl').innerHTML=fl.length?fl.map(findingHTML).join(''):`<div class="empty">${t('no_find')}</div>`;
+ $('#fl').innerHTML=(d.group?`<button class="btn" id="grpgo" style="width:100%;margin-bottom:10px">التقرير الشامل (العادي والعميق وZAP)</button><div id="grpout"></div>`:'')+(fl.length?fl.map(findingHTML).join(''):`<div class="empty">${t('no_find')}</div>`);if($('#grpgo'))$('#grpgo').onclick=openGroup;
  document.querySelectorAll('.tile').forEach(e=>e.classList.toggle('on',e.dataset.k===fsev));
 }
 async function scanView2(id){
