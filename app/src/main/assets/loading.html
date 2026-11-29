@@ -38,6 +38,16 @@ html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;
 .num{position:absolute;pointer-events:none;
   font:700 13px ui-monospace,Menlo,Consolas,monospace;transform:translate(-50%,-50%)}
 
+/* terminal lines */
+.log{position:fixed;left:24px;right:24px;bottom:calc(92px + env(safe-area-inset-bottom,0px));
+  height:108px;overflow:hidden;direction:ltr;display:flex;flex-direction:column;justify-content:flex-end;
+  font:14px/27px ui-monospace,Menlo,Consolas,monospace;color:#2fbf8a;
+  -webkit-mask-image:linear-gradient(transparent,#000 45%);mask-image:linear-gradient(transparent,#000 45%)}
+.ln{display:flex;gap:8px;white-space:nowrap;animation:lnin .25s ease-out}
+.ln i{flex:1;min-width:12px;border-bottom:2px dotted rgba(47,191,138,.5);margin-bottom:8px}
+.ln b{font-weight:400;color:#5eead4}
+@keyframes lnin{from{opacity:0;transform:translateY(6px)}}
+
 /* progress */
 .load{position:fixed;left:24px;right:24px;
   bottom:calc(34px + env(safe-area-inset-bottom,0px))}
@@ -58,6 +68,8 @@ html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;
   <svg class="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg>
 </div>
 
+<div class="log" id="log"></div>
+
 <div class="load">
   <div class="track"><div class="fill" id="fill"></div></div>
   <div class="meta"><span id="label">تحميل قواعد الفحص</span><span id="pct">0%</span></div>
@@ -65,13 +77,33 @@ html,body{height:100%;margin:0;background:var(--bg);overflow:hidden;
 
 <script>
 /* Hook for the app: setProgress(40, 'تحميل قواعد الفحص') */
-window.setProgress=function(p,label){
+/* When the bar passes a threshold, the matching line is printed above it. */
+const STEPS=[[6,'starting engine','ok'],[18,'analyzing responses','ok'],[32,'loading rules','47 checks'],
+  [48,'session guard','armed'],[62,'resolving target','ok'],[76,'checking modules','7 ready'],[90,'building report','ok']];
+let shown=0,auto=0,external=false,finished=false;
+
+function addLine(name,val){
+  const log=document.getElementById('log'),d=document.createElement('div');
+  d.className='ln';d.innerHTML='<span>&gt; '+name+'</span><i></i><b>'+val+'</b>';
+  log.appendChild(d);
+  while(log.children.length>4)log.removeChild(log.firstChild);
+}
+function apply(p,label){
   p=Math.max(0,Math.min(100,Math.round(p)));
   document.getElementById('fill').style.width=p+'%';
   document.getElementById('pct').textContent=p+'%';
   if(label)document.getElementById('label').textContent=label;
-};
-if(location.search.indexOf('demo')>-1){let p=0;const t=setInterval(()=>{p+=2;setProgress(p);if(p>=100)clearInterval(t)},120)}
+  while(shown<STEPS.length&&p>=STEPS[shown][0]){addLine(STEPS[shown][1],STEPS[shown][2]);shown++}
+  if(p>=100&&!finished){finished=true;
+    if(typeof window.onSplashDone==='function')setTimeout(window.onSplashDone,500)}
+}
+/* The app can drive the bar itself; otherwise it runs on its own in about 5 seconds. */
+window.setProgress=function(p,label){external=true;apply(p,label)};
+const timer=setInterval(()=>{
+  if(external||finished){if(finished)clearInterval(timer);return}
+  auto+=auto<70?1.7:auto<92?1:1.4;apply(auto);
+},90);
+apply(0);
 
 /* ---------- code rain ---------- */
 (function(){
