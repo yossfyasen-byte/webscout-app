@@ -42,6 +42,19 @@ html,body{margin:0;height:100%;background:#05070a;color:#e8ecf3;font-family:syst
 #fill{height:100%;width:0;background:linear-gradient(90deg,#ff4d6d,#ff8fa3);box-shadow:0 0 12px rgba(255,77,109,.6)}
 .row{display:flex;justify-content:space-between;margin-top:10px;font-size:13px;color:#8b93a7}
 #pct{font-family:ui-monospace,Menlo,Consolas,monospace;color:#ff8fa3}
+.ak-wrap{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(290px,86vw);height:min(290px,86vw);opacity:0;transition:opacity .4s}
+#load.on ~ .ak-wrap{opacity:1}
+.ak{position:absolute;inset:0}
+.ak-halo{position:absolute;left:50%;top:50%;width:52%;height:52%;transform:translate(-50%,-50%);border-radius:50%;border:2px solid rgba(255,77,109,.75);box-shadow:0 0 18px rgba(255,77,109,.6),inset 0 0 18px rgba(255,77,109,.3);animation:akp 2s ease-in-out infinite;transition:box-shadow .2s}
+.ak-halo.hit{box-shadow:0 0 38px #ff4d6d,inset 0 0 30px #ff4d6d}
+@keyframes akp{0%,100%{opacity:.55}50%{opacity:1}}
+.ak-shield{position:absolute;left:25%;top:25%;width:50%;height:50%;fill:rgba(255,77,109,.12);stroke:#ff4d6d;stroke-width:1.2;filter:drop-shadow(0 0 8px #ff4d6d)}
+.ak-v{position:absolute;width:30px;height:30px;margin:-15px 0 0 -15px;filter:drop-shadow(0 0 5px rgba(244,63,94,.8))}
+.ak-v svg{width:100%;height:100%;display:block}
+.ak-v.dead{opacity:0;transform:scale(1.9);transition:transform .25s ease-out,opacity .25s}
+.ak-boom{position:absolute;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid #7dd3fc;box-shadow:0 0 16px #38bdf8;pointer-events:none;animation:akb .5s ease-out forwards}
+@keyframes akb{from{transform:scale(.2);opacity:1}to{transform:scale(2.6);opacity:0}}
+.ak-bit{position:absolute;font:700 12px ui-monospace,Menlo,Consolas,monospace;color:#7dd3fc;text-shadow:0 0 6px #38bdf8;pointer-events:none;transform:translate(-50%,-50%)}
 @keyframes logo{to{opacity:1;transform:none}}
 @keyframes fade{to{opacity:1}}
 @keyframes up{to{opacity:1;transform:none}}
@@ -69,10 +82,10 @@ html,body{margin:0;height:100%;background:#05070a;color:#e8ecf3;font-family:syst
     </div>
   </div>
   <div id="load">
-    <div id="term"></div>
-    <div class="bar"><div id="fill"></div></div>
+        <div class="bar"><div id="fill"></div></div>
     <div class="row"><span id="msg">تهيئة التطبيق</span><span id="pct">0%</span></div>
   </div>
+  <div class="ak-wrap"><div class="ak" id="ak"><div class="ak-halo" id="akhalo"></div><svg class="ak-shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z"/></svg></div></div>
 </div>
 <script>
 const SERVER = 'http://127.0.0.1:8765/';
@@ -104,29 +117,52 @@ const term = document.getElementById('term');
   }, 60);
 })();
 
-/* سطور تشبه سجل الفحص */
-const LINES = [
-  'resolving target ................. ok',
-  'probing ports 80,443,8080 ........ open',
-  'crawling links ................... 48 found',
-  'checking security headers ........ done',
-  'testing parameters ............... 12 inputs',
-  'tls handshake .................... TLSv1.3',
-  'scanning sensitive paths ......... 186 req',
-  'analyzing responses .............. ok',
-  'loading rules .................... 47 checks',
-  'session guard .................... armed'
-];
-let li = 0;
-const logTimer = setInterval(() => {
-  if (!term.offsetParent) return;
-  const d = document.createElement('div');
-  d.textContent = '> ' + LINES[li % LINES.length];
-  term.appendChild(d);
-  while (term.children.length > 4) term.removeChild(term.firstChild);
-  li++;
-}, 380);
 
+const AK_VIRUS='<svg viewBox="0 0 64 64"><defs><radialGradient id="akg" cx="38%" cy="32%"><stop offset="0" stop-color="#ffb3c1"/><stop offset=".5" stop-color="#e11d48"/><stop offset="1" stop-color="#7f0a24"/></radialGradient></defs>'
+ + [0,25.7,51.4,77.1,102.8,128.6,154.3,180,205.7,231.4,257.1,282.8,308.6,334.3].map(a=>{const r=Math.PI*a/180,c=Math.cos(r),d=Math.sin(r);return `<line x1="${32+c*17}" y1="${32+d*17}" x2="${32+c*25}" y2="${32+d*25}" stroke="#ff4d6d" stroke-width="2.4"/><circle cx="${32+c*27}" cy="${32+d*27}" r="3.2" fill="#ffb3c1"/>`}).join('')
+ + '<circle cx="32" cy="32" r="17" fill="url(#akg)"/><ellipse cx="26" cy="26" rx="6" ry="3.5" fill="#fff" opacity=".3"/>'
+ + '<circle cx="29" cy="35" r="2" fill="#fda4af" opacity=".6"/><circle cx="37" cy="30" r="1.5" fill="#fda4af" opacity=".5"/></svg>';
+function startAttack(){
+ const root=document.getElementById('ak'); if(!root)return;
+ const halo=document.getElementById('akhalo');
+ const C=50, RS=46, RH=26, act=[];
+ const rnd=(a,b)=>a+Math.random()*(b-a);
+ const bit=()=>Math.random()<.5?'0':'1';
+ function spawn(){
+  const a=Math.random()*Math.PI*2, ja=a+rnd(-.2,.2);
+  const el=document.createElement('span'); el.className='ak-v'; el.innerHTML=AK_VIRUS;
+  root.appendChild(el);
+  act.push({el,sx:C+RS*Math.cos(a),sy:C+RS*Math.sin(a),tx:C+RH*Math.cos(ja),ty:C+RH*Math.sin(ja),t0:performance.now(),d:rnd(1000,1500),st:'fly'});
+ }
+ function impact(v){
+  v.st='dead';
+  halo.classList.add('hit'); setTimeout(()=>halo.classList.remove('hit'),220);
+  const bx=v.tx, by=v.ty;
+  const boom=document.createElement('span'); boom.className='ak-boom';
+  boom.style.left=bx+'%'; boom.style.top=by+'%'; root.appendChild(boom); setTimeout(()=>boom.remove(),520);
+  for(let i=0;i<8;i++){
+   const b=document.createElement('span'); b.className='ak-bit'; b.textContent=bit();
+   b.style.left=bx+'%'; b.style.top=by+'%'; root.appendChild(b);
+   const ang=Math.random()*Math.PI*2, dist=rnd(28,60);
+   const an=b.animate([{transform:'translate(-50%,-50%)',opacity:1},{transform:`translate(calc(-50% + ${Math.cos(ang)*dist}px),calc(-50% + ${Math.sin(ang)*dist}px))`,opacity:0}],{duration:800,easing:'ease-out'});
+   an.onfinish=()=>b.remove();
+  }
+  v.el.classList.add('dead'); setTimeout(()=>v.el.remove(),280);
+  setTimeout(spawn,rnd(200,450));
+ }
+ function tick(now){
+  for(const v of act){
+   if(v.st!=='fly')continue;
+   const p=Math.min(1,(now-v.t0)/v.d), e=p*p;
+   if(p>=1){impact(v);continue}
+   v.el.style.left=(v.sx+(v.tx-v.sx)*e)+'%'; v.el.style.top=(v.sy+(v.ty-v.sy)*e)+'%';
+  }
+  for(let i=act.length-1;i>=0;i--)if(act[i].st==='dead')act.splice(i,1);
+  requestAnimationFrame(tick);
+ }
+ for(let i=0;i<3;i++)setTimeout(spawn,i*300);
+ requestAnimationFrame(tick);
+}
 function termuxOk() {
   try { return window.Android && Android.termuxInstalled ? !!Android.termuxInstalled() : true; }
   catch (e) { return true; }
@@ -149,20 +185,7 @@ function setProgress(p) {
   msg.textContent = label(p);
 }
 
-setTimeout(() => {
-  document.getElementById('intro').classList.add('gone');
-  document.getElementById('load').classList.add('on');
-  let p = 0;
-  const timer = setInterval(() => {
-    p = Math.min(100, p + 2);
-    setProgress(p);
-    if (p >= 100) {
-      clearInterval(timer);
-      clearInterval(logTimer);
-      setTimeout(finish, 250);
-    }
-  }, 50);
-}, 3000);
+setTimeout(() => location.replace('file:///android_asset/loading.html'), 3000);
 
 async function finish() {
   if (!termuxOk()) { location.replace(OFFLINE); return; }
