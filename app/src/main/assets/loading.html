@@ -95,14 +95,31 @@ function apply(p,label){
   if(label)document.getElementById('label').textContent=label;
   while(shown<STEPS.length&&p>=STEPS[shown][0]){addLine(STEPS[shown][1],STEPS[shown][2]);shown++}
   if(p>=100&&!finished){finished=true;
-    if(typeof window.onSplashDone==='function')setTimeout(window.onSplashDone,500)}
+    if(typeof window.onSplashDone==='function')setTimeout(window.onSplashDone,400)}
 }
 /* The app can drive the bar itself; otherwise it runs on its own in about 5 seconds. */
 window.setProgress=function(p,label){external=true;apply(p,label)};
 const timer=setInterval(()=>{
   if(external||finished){if(finished)clearInterval(timer);return}
-  auto+=auto<70?1.7:auto<92?1:1.4;apply(auto);
+  auto+=2.5;apply(auto);
 },90);
+/* Handoff, same logic as the old loading screen */
+const SERVER='http://127.0.0.1:8765/', OFFLINE='file:///android_asset/offline.html';
+function termuxOk(){
+  try{return window.Android&&Android.termuxInstalled?!!Android.termuxInstalled():true}catch(e){return true}
+}
+function serverUp(){
+  const ping=fetch(SERVER+'manifest.json',{mode:'no-cors',cache:'no-store'}).then(()=>true,()=>false);
+  const timeout=new Promise(r=>setTimeout(()=>r(false),1500));
+  return Promise.race([ping,timeout]);
+}
+const firstCheck=serverUp();            // starts now, so the animation hides the wait
+window.onSplashDone=async function(){
+  if(!termuxOk()){location.replace(OFFLINE);return}
+  let up=await firstCheck;
+  if(!up)up=await serverUp();           // server may have started meanwhile
+  location.replace(up?SERVER:OFFLINE);
+};
 apply(0);
 
 /* ---------- code rain ---------- */
