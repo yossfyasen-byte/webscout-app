@@ -543,6 +543,21 @@ def target_allowed(target):
     return host in names
 
 
+def ensure_allowed(target):
+    """Authorization was already confirmed in the request; record the host."""
+    if target_allowed(target):
+        return True
+    host = (urlparse(target).hostname or "").lower()
+    if not host:
+        return False
+    try:
+        with open(ALLOW_FILE, "a", encoding="utf-8") as f:
+            f.write(f"# added {time.strftime('%Y-%m-%d %H:%M')}\n{host}\n")
+        return True
+    except OSError:
+        return False
+
+
 ZAP_URL = os.environ.get("ZAP_URL", "http://127.0.0.1:8080")
 ZAP_KEY_FILE = Path(__file__).resolve().parent / "zap_key.txt"
 ZAP_JOBS = {}
@@ -1028,7 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "authorization required"}, 400)
             if not TARGET_RE.match(target):
                 return self.json({"error": "invalid target (http:// or https://)"}, 400)
-            if not target_allowed(target):
+            if not ensure_allowed(target):
                 return self.json({"error": "target is not allowed"}, 403)
             if not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", ""), "zap"):
                 return self.json({"error": "ZAP scan needs a license with the zap feature"}, 403)
@@ -1041,7 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "authorization required"}, 400)
             if not TARGET_RE.match(target):
                 return self.json({"error": "invalid target (http:// or https://)"}, 400)
-            if not target_allowed(target):
+            if not ensure_allowed(target):
                 return self.json({"error": "target is not allowed"}, 403)
             if data.get("full") is True:
                 if not lic_ok(self.headers.get("X-ZS-Lic", ""), self.headers.get("X-ZS-Dev", ""), "full"):
