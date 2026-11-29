@@ -20,7 +20,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Decode keystore
+        env:
+          KS_B64: ${{ secrets.KS_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ks.jks"
+            echo "KS_PATH=$RUNNER_TEMP/ks.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build debug APK
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KS_ALIAS: ${{ secrets.KS_ALIAS }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
